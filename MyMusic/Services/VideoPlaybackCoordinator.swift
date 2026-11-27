@@ -39,19 +39,55 @@ final class VideoPlaybackCoordinator: NSObject, ObservableObject {
 
     private override init() {
         super.init()
-        NotificationCenter.default.publisher(for: UIApplication.didEnterBackgroundNotification)
-            .receive(on: DispatchQueue.main)
-            .sink { [weak self] _ in
+        self.isAppInBackground = UIApplication.shared.applicationState == .background
+
+        NotificationCenter.default.addObserver(
+            forName: UIApplication.didEnterBackgroundNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
                 self?.isAppInBackground = true
             }
-            .store(in: &lifecycleCancellables)
+        }
 
-        NotificationCenter.default.publisher(for: UIApplication.willEnterForegroundNotification)
-            .receive(on: DispatchQueue.main)
-            .sink { [weak self] _ in
+        NotificationCenter.default.addObserver(
+            forName: UIApplication.willEnterForegroundNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
                 self?.isAppInBackground = false
             }
-            .store(in: &lifecycleCancellables)
+        }
+
+        NotificationCenter.default.addObserver(
+            forName: UIApplication.didBecomeActiveNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.isAppInBackground = false
+            }
+        }
+
+        NotificationCenter.default.addObserver(
+            forName: AVAudioSession.mediaServicesWereResetNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.recoverAfterMediaServicesReset()
+            }
+        }
+    }
+
+    private func recoverAfterMediaServicesReset() {
+        guard hasActiveVideo, let url = currentURL else { return }
+        let savedTime = PlaybackProgress.shared.currentTime
+        let shouldAutoPlay = (player?.rate ?? 0) > 0
+        stopAndRelease()
+        prepare(url: url, startPosition: savedTime, autoPlay: shouldAutoPlay, rate: targetPlaybackRate, volume: targetVolume)
     }
 
     func prepare(
@@ -61,7 +97,9 @@ final class VideoPlaybackCoordinator: NSObject, ObservableObject {
         rate: Float = 1.0,
         volume: Float = 1.0
     ) {
-        configureVideoAudioSession()
+        if autoPlay {
+            configureVideoAudioSession()
+        }
 
         self.targetPlaybackRate = max(0.25, min(rate, 2.0))
         self.targetVolume = volume
@@ -257,10 +295,27 @@ final class VideoPlayerLayerUIView: UIView {
             let ready = layer.isReadyForDisplay
             DispatchQueue.main.async {
                 guard let self = self else { return }
-                self.playerLayer.opacity = ready ? 1.0 : 0.0
-                self.backgroundColor = ready ? .black : .clear
+                self.syncVisibility(isReady: ready)
             }
         }
+    }
+
+    func attachPlayer(_ newPlayer: AVPlayer?) {
+        if playerLayer.player !== newPlayer {
+            playerLayer.player = newPlayer
+        }
+        if let newPlayer = newPlayer {
+            let itemReady = (newPlayer.currentItem?.status == .readyToPlay)
+            syncVisibility(isReady: playerLayer.isReadyForDisplay || itemReady)
+        } else {
+            syncVisibility(isReady: false)
+        }
+    }
+
+    private func syncVisibility(isReady: Bool) {
+        let shouldShow = (playerLayer.player != nil) && isReady
+        playerLayer.opacity = shouldShow ? 1.0 : 0.0
+        backgroundColor = shouldShow ? .black : .clear
     }
 
     required init?(coder: NSCoder) {
@@ -430,17 +485,15 @@ private struct MiniVideoLayerRepresentable: UIViewRepresentable {
         let view = VideoPlayerLayerUIView(frame: .zero)
         view.playerLayer.videoGravity = .resizeAspectFill
         view.isUserInteractionEnabled = false
-        view.playerLayer.player = player
+        view.attachPlayer(player)
         return view
     }
 
     func updateUIView(_ uiView: VideoPlayerLayerUIView, context: Context) {
-        if uiView.playerLayer.player !== player {
-            uiView.playerLayer.player = player
-        }
+        uiView.attachPlayer(player)
     }
 
     static func dismantleUIView(_ uiView: VideoPlayerLayerUIView, coordinator: ()) {
-        uiView.playerLayer.player = nil
+        uiView.attachPlayer(nil)
     }
 }

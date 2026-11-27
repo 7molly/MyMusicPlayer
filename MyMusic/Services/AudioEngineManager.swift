@@ -182,6 +182,12 @@ final class AudioEngineManager: NSObject, ObservableObject {
     func handleWillEnterForeground() {
         logger.info("Приложение возвращается на передний план: синхронизируем позицию из аудиоузла")
         if isPlaying {
+            if !engine.isRunning {
+                try? ensureEngineRunning()
+                if !playerNode.isPlaying {
+                    playerNode.play()
+                }
+            }
             updateCurrentTime()
             startTimer()
         }

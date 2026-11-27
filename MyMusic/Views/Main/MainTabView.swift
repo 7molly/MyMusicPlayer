@@ -565,9 +565,12 @@ final class AppleMusicPlayerHostController: UIViewController, UIGestureRecognize
             .store(in: &cancellables)
 
         VideoPlaybackCoordinator.shared.$player
-            .combineLatest(VideoPlaybackCoordinator.shared.$isFullScreenPresented)
+            .combineLatest(
+                VideoPlaybackCoordinator.shared.$isFullScreenPresented,
+                VideoPlaybackCoordinator.shared.$isAppInBackground
+            )
             .receive(on: DispatchQueue.main)
-            .sink { [weak self] _, _ in
+            .sink { [weak self] _, _, _ in
                 self?.updateVideoLayerState()
             }
             .store(in: &cancellables)
@@ -608,13 +611,23 @@ final class AppleMusicPlayerHostController: UIViewController, UIGestureRecognize
         NotificationCenter.default.publisher(for: UIApplication.didEnterBackgroundNotification)
             .sink { [weak self] _ in
                 // Отцепляем слой при уходе в фон, чтобы iOS продолжала воспроизводить звук видео без паузы
-                self?.videoPlayerView.playerLayer.player = nil
+                self?.videoPlayerView.attachPlayer(nil)
             }
             .store(in: &cancellables)
 
         NotificationCenter.default.publisher(for: UIApplication.willEnterForegroundNotification)
             .sink { [weak self] _ in
                 self?.updateVideoLayerState()
+                self?.updateAnimatedCoverState()
+            }
+            .store(in: &cancellables)
+
+        NotificationCenter.default.publisher(for: UIApplication.didBecomeActiveNotification)
+            .sink { [weak self] _ in
+                guard let self = self else { return }
+                self.updateVideoLayerState()
+                self.updateAnimatedCoverState()
+                self.applyProgress(self.currentT, forceSyncHiddenStates: true)
             }
             .store(in: &cancellables)
 
@@ -929,15 +942,13 @@ final class AppleMusicPlayerHostController: UIViewController, UIGestureRecognize
            let player = coordinator.player,
            !coordinator.isAppInBackground,
            !coordinator.isFullScreenPresented {
-            if videoPlayerView.playerLayer.player !== player {
-                videoPlayerView.playerLayer.player = player
-            }
+            videoPlayerView.attachPlayer(player)
             if videoPlayerView.isHidden {
                 videoPlayerView.isHidden = false
                 videoPlayerView.alpha = 1.0
             }
         } else if !videoPlayerView.isHidden || videoPlayerView.playerLayer.player != nil {
-            videoPlayerView.playerLayer.player = nil
+            videoPlayerView.attachPlayer(nil)
             videoPlayerView.alpha = 0.0
             videoPlayerView.isHidden = true
         }

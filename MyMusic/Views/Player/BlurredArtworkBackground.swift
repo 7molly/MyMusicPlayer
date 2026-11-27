@@ -2,6 +2,45 @@ import SwiftUI
 import UIKit
 import CoreImage
 import ImageIO
+import Combine
+
+/// Надёжный наблюдатель активности приложения (работает стабильно даже внутри UIHostingController на iOS 16+)
+@MainActor
+final class AppActiveStateObserver: ObservableObject {
+    static let shared = AppActiveStateObserver()
+
+    @Published private(set) var isActive: Bool
+
+    private var cancellables = Set<AnyCancellable>()
+
+    private init() {
+        self.isActive = UIApplication.shared.applicationState != .background
+
+        NotificationCenter.default.publisher(for: UIApplication.didBecomeActiveNotification)
+            .sink { [weak self] _ in
+                self?.isActive = true
+            }
+            .store(in: &cancellables)
+
+        NotificationCenter.default.publisher(for: UIApplication.willEnterForegroundNotification)
+            .sink { [weak self] _ in
+                self?.isActive = true
+            }
+            .store(in: &cancellables)
+
+        NotificationCenter.default.publisher(for: UIApplication.willResignActiveNotification)
+            .sink { [weak self] _ in
+                self?.isActive = false
+            }
+            .store(in: &cancellables)
+
+        NotificationCenter.default.publisher(for: UIApplication.didEnterBackgroundNotification)
+            .sink { [weak self] _ in
+                self?.isActive = false
+            }
+            .store(in: &cancellables)
+    }
+}
 
 /// Готовая размытая миниатюра: декодирование и фильтры не участвуют в анимации.
 final class ArtworkBackdropCache {
@@ -12,7 +51,7 @@ final class ArtworkBackdropCache {
     private lazy var context = CIContext(options: [.cacheIntermediates: false])
 
     private init() {
-        cache.totalCostLimit = 12 * 1024 * 1024
+        cache.totalCostLimit = 8 * 1024 * 1024
         NotificationCenter.default.addObserver(
             self, selector: #selector(clear),
             name: UIApplication.didReceiveMemoryWarningNotification, object: nil
@@ -70,9 +109,14 @@ final class ArtworkBackdropCache {
             .applyingGaussianBlur(sigma: 9)
             .cropped(to: image.extent)
             .applyingFilter("CIColorControls", parameters: [kCIInputSaturationKey: 1.18])
-        guard let cgImage = context.createCGImage(backdrop, from: image.extent) else { return nil }
-        let raw = UIImage(cgImage: cgImage)
-        return raw.preparingForDisplay() ?? raw
+        if let cgImage = context.createCGImage(backdrop, from: image.extent) {
+            let raw = UIImage(cgImage: cgImage)
+            return raw.preparingForDisplay() ?? raw
+        }
+
+        // Фолбэк на базовый CGImage, если Metal/CIContext временно недоступен после пробуждения
+        let fallback = UIImage(cgImage: thumbnail)
+        return fallback.preparingForDisplay() ?? fallback
     }
 }
 
@@ -85,8 +129,8 @@ struct BlurredArtworkBackground: View {
     @State private var backdrop: UIImage?
     @State private var loadedKey: String?
     @ObservedObject private var themeManager = ThemeManager.shared
+    @ObservedObject private var activeObserver = AppActiveStateObserver.shared
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @Environment(\.scenePhase) private var scenePhase
 
     private var artworkKey: String? {
         guard let artworkData, !artworkData.isEmpty else { return nil }
@@ -100,7 +144,7 @@ struct BlurredArtworkBackground: View {
         let resolvedBackdrop = gradientEnabled
             ? (ArtworkBackdropCache.shared.cachedImage(for: artworkData) ?? (loadedKey == key ? backdrop : nil))
             : nil
-        let animate = gradientEnabled && themeManager.isPlayerGradientMotionEnabled && isMoving && !reduceMotion && scenePhase == .active
+        let animate = gradientEnabled && themeManager.isPlayerGradientMotionEnabled && isMoving && !reduceMotion && activeObserver.isActive
 
         let backdropOpacity = min(1.0, max(0.20, intensity))
         let topScrim = min(0.65, max(0.08, 0.34 - (intensity - 1.0) * 0.22))
@@ -122,7 +166,6 @@ struct BlurredArtworkBackground: View {
                             time: (animate && !reduceMotion) ? timeline.date.timeIntervalSinceReferenceDate : 0
                         )
                     }
-                    .id(resolvedBackdrop)
                     .saturation(0.85 + intensity * 0.25)
                     .opacity(backdropOpacity)
                 }
@@ -141,6 +184,16 @@ struct BlurredArtworkBackground: View {
         .accessibilityHidden(true)
         .onAppear { updateBackdrop(forKey: key) }
         .onChange(of: key) { newKey in updateBackdrop(forKey: newKey) }
+        .onChange(of: activeObserver.isActive) { active in
+            if active && (ArtworkBackdropCache.shared.cachedImage(for: artworkData) == nil || loadedKey != key || backdrop == nil) {
+                updateBackdrop(forKey: key)
+            }
+        }
+        .onChange(of: themeManager.isPlayerGradientEnabled) { enabled in
+            if enabled && backdrop == nil {
+                updateBackdrop(forKey: key)
+            }
+        }
     }
 
     private func movingCover(_ image: UIImage, time: TimeInterval) -> some View {
