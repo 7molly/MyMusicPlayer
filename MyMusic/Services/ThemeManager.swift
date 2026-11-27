@@ -139,6 +139,27 @@ final class ThemeManager: ObservableObject {
         }
     }
 
+    /// Включён ли цветной градиент фона от обложки в полноэкранном плеере
+    @Published var isPlayerGradientEnabled: Bool {
+        didSet {
+            UserDefaults.standard.set(isPlayerGradientEnabled, forKey: playerGradientEnabledKey)
+        }
+    }
+
+    /// Интенсивность / насыщенность градиента фона в плеере (0.15 ... 1.4)
+    @Published var playerGradientIntensity: Double {
+        didSet {
+            UserDefaults.standard.set(playerGradientIntensity, forKey: playerGradientIntensityKey)
+        }
+    }
+
+    /// Плавное перетекание (движение) градиента обложки в плеере
+    @Published var isPlayerGradientMotionEnabled: Bool {
+        didSet {
+            UserDefaults.standard.set(isPlayerGradientMotionEnabled, forKey: playerGradientMotionKey)
+        }
+    }
+
     var colorScheme: ColorScheme? {
         colorSchemeOption.colorScheme
     }
@@ -155,6 +176,9 @@ final class ThemeManager: ObservableObject {
 
     private let themeModeKey = "App_Theme_Mode_Setting"
     private let accentColorKey = "App_Accent_Color_RGBA_Data"
+    private let playerGradientEnabledKey = "App_Player_Gradient_Enabled"
+    private let playerGradientIntensityKey = "App_Player_Gradient_Intensity"
+    private let playerGradientMotionKey = "App_Player_Gradient_Motion"
 
     private init() {
         // Загрузка сохранённой темы
@@ -163,6 +187,26 @@ final class ThemeManager: ObservableObject {
             self.colorSchemeOption = savedMode
         } else {
             self.colorSchemeOption = .system
+        }
+
+        // Настройки градиента плеера
+        if UserDefaults.standard.object(forKey: playerGradientEnabledKey) == nil {
+            self.isPlayerGradientEnabled = true
+        } else {
+            self.isPlayerGradientEnabled = UserDefaults.standard.bool(forKey: playerGradientEnabledKey)
+        }
+
+        if UserDefaults.standard.object(forKey: playerGradientIntensityKey) == nil {
+            self.playerGradientIntensity = 1.0
+        } else {
+            let stored = UserDefaults.standard.double(forKey: playerGradientIntensityKey)
+            self.playerGradientIntensity = min(max(stored, 0.15), 1.4)
+        }
+
+        if UserDefaults.standard.object(forKey: playerGradientMotionKey) == nil {
+            self.isPlayerGradientMotionEnabled = true
+        } else {
+            self.isPlayerGradientMotionEnabled = UserDefaults.standard.bool(forKey: playerGradientMotionKey)
         }
 
         // Загрузка сохранённого цвета акцента

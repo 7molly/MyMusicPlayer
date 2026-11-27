@@ -1,4 +1,5 @@
 import Foundation
+import AVFoundation
 import Combine
 import UIKit
 
@@ -54,15 +55,18 @@ struct Playlist: Identifiable, Codable, Equatable, Hashable {
         try container.encode(isPinned, forKey: .isPinned)
     }
 
-    /// Получение актуальных объектов треков из медиатеки
+    /// Получение актуальных объектов треков/видео из медиатеки
     func resolvedTracks(in store: LibraryStore) -> [Track] {
-        trackIDs.compactMap { id in store.tracks.first(where: { $0.id == id }) }
+        trackIDs.compactMap { id in
+            store.tracks.first(where: { $0.id == id }) ?? store.videos.first(where: { $0.id == id })
+        }
     }
 
     /// Обложка плейлиста (собственная или из первого трека)
     func resolvedArtwork(in store: LibraryStore) -> Data? {
         if let artworkData = artworkData { return artworkData }
-        if let firstID = trackIDs.first, let track = store.tracks.first(where: { $0.id == firstID }) {
+        if let firstID = trackIDs.first,
+           let track = store.tracks.first(where: { $0.id == firstID }) ?? store.videos.first(where: { $0.id == firstID }) {
             return track.artworkData
         }
         return nil
@@ -81,6 +85,7 @@ final class LibraryStore: ObservableObject {
     @Published var tracks: [Track] = []
     @Published var albums: [Album] = []
     @Published var playlists: [Playlist] = []
+    @Published var videos: [Track] = []
 
     private let fileManager = FileManager.default
 
@@ -101,6 +106,7 @@ final class LibraryStore: ObservableObject {
         var albums: [Album]
         var tracks: [Track]
         var playlists: [Playlist]?
+        var videos: [Track]?
     }
 
     init() {
@@ -120,6 +126,8 @@ final class LibraryStore: ObservableObject {
             self.albums = decoded.albums
             self.tracks = decoded.tracks
             self.playlists = decoded.playlists ?? []
+            self.videos = decoded.videos ?? []
+            repairAlbumTrackOrderingIfNeeded()
             upgradeExistingArtworksTo2000IfNeeded()
             DispatchQueue.main.async {
                 PlayerViewModel.shared.restorePlaybackState(in: self)
@@ -129,41 +137,152 @@ final class LibraryStore: ObservableObject {
         }
     }
 
+    /// Восстанавливает правильные номера треков для уже сохранённых альбомов (из имени файла «01 - ...», плейлиста или ID3-тегов)
+    private func repairAlbumTrackOrderingIfNeeded() {
+        var didChangeSync = false
+        var asyncFallbackAlbumIndices: [Int] = []
+
+        for albumIdx in albums.indices where albums[albumIdx].tracks.count > 1 {
+            let uniqueNumbers = Set(albums[albumIdx].tracks.map { $0.trackNumber })
+            guard uniqueNumbers.count <= 1 else { continue }
+
+            // 1. Попытка мгновенно восстановить из префикса имени файла («01 - Title.mp3»)
+            var extractedMap: [UUID: Int] = [:]
+            for track in albums[albumIdx].tracks {
+                let fileName = URL(fileURLWithPath: track.relativeFilePath).deletingPathExtension().lastPathComponent
+                if let parsed = Track.leadingTrackNumber(inFileName: fileName) {
+                    extractedMap[track.id] = parsed
+                }
+            }
+
+            // 2. Если префиксов в файлах нет, пробуем порядок одноимённого плейлиста
+            if Set(extractedMap.values).count <= 1,
+               let matchingPlaylist = playlists.first(where: { $0.title.caseInsensitiveCompare(albums[albumIdx].title) == .orderedSame }) {
+                for (pos, trackID) in matchingPlaylist.trackIDs.enumerated() {
+                    if albums[albumIdx].tracks.contains(where: { $0.id == trackID }) {
+                        extractedMap[trackID] = pos + 1
+                    }
+                }
+            }
+
+            if Set(extractedMap.values).count > 1 {
+                for tIdx in albums[albumIdx].tracks.indices {
+                    let tid = albums[albumIdx].tracks[tIdx].id
+                    if let newNum = extractedMap[tid] {
+                        albums[albumIdx].tracks[tIdx].trackNumber = newNum
+                        albums[albumIdx].tracks[tIdx].originalTrackNumber = newNum
+                        if let globalIdx = tracks.firstIndex(where: { $0.id == tid }) {
+                            tracks[globalIdx].trackNumber = newNum
+                            tracks[globalIdx].originalTrackNumber = newNum
+                        }
+                    }
+                }
+                didChangeSync = true
+            } else {
+                asyncFallbackAlbumIndices.append(albumIdx)
+            }
+        }
+
+        if didChangeSync {
+            save()
+        }
+
+        guard !asyncFallbackAlbumIndices.isEmpty else { return }
+
+        // 3. Для локальных файлов без префиксов дочитываем ID3/iTunes TRCK/trkn теги в фоне
+        let albumSnapshots: [(UUID, [Track])] = asyncFallbackAlbumIndices.map { (albums[$0].id, albums[$0].tracks) }
+        Task.detached(priority: .utility) { [weak self] in
+            var updatesByAlbum: [UUID: [UUID: Int]] = [:]
+
+            for (albumID, albumTracks) in albumSnapshots {
+                var numMap: [UUID: Int] = [:]
+                for track in albumTracks {
+                    if let url = track.resolvedFileURL() {
+                        let asset = AVURLAsset(url: url)
+                        let fileName = url.deletingPathExtension().lastPathComponent
+                        if let tagNum = await Track.extractTrackNumber(from: asset, fileName: fileName) {
+                            numMap[track.id] = tagNum
+                        }
+                    }
+                }
+                if Set(numMap.values).count > 1 {
+                    updatesByAlbum[albumID] = numMap
+                }
+            }
+
+            guard !updatesByAlbum.isEmpty else { return }
+            let finalUpdates = updatesByAlbum
+            await MainActor.run { [weak self] in
+                guard let self = self else { return }
+                var changed = false
+                for (albumID, numMap) in finalUpdates {
+                    if let aIdx = self.albums.firstIndex(where: { $0.id == albumID }) {
+                        for tIdx in self.albums[aIdx].tracks.indices {
+                            let tid = self.albums[aIdx].tracks[tIdx].id
+                            if let newNum = numMap[tid] {
+                                self.albums[aIdx].tracks[tIdx].trackNumber = newNum
+                                self.albums[aIdx].tracks[tIdx].originalTrackNumber = newNum
+                                if let gIdx = self.tracks.firstIndex(where: { $0.id == tid }) {
+                                    self.tracks[gIdx].trackNumber = newNum
+                                    self.tracks[gIdx].originalTrackNumber = newNum
+                                }
+                                changed = true
+                            }
+                        }
+                    }
+                }
+                if changed {
+                    self.save()
+                }
+            }
+        }
+    }
+
     /// Фоновое обновление ранее сохранённых обложек с низким разрешением до 2000×2000 px
     private func upgradeExistingArtworksTo2000IfNeeded() {
         Task.detached(priority: .utility) { [weak self] in
+            // Даём приложению мгновенно отрисовать первый кадр и завершить стартовые анимации
+            try? await Task.sleep(nanoseconds: 1_500_000_000)
             guard let self = self else { return }
-            var changed = false
-            for i in self.tracks.indices {
-                if let data = self.tracks[i].artworkData,
+
+            let (tracksSnapshot, albumsSnapshot) = await MainActor.run {
+                (self.tracks, self.albums)
+            }
+
+            var updatedTracks: [(UUID, Data)] = []
+            for track in tracksSnapshot {
+                if let data = track.artworkData,
                    let img = UIImage(data: data),
-                   img.size.width < 1800 || img.size.height < 1800 {
-                    if let upgraded = ArtworkProcessor.processTo2000x2000(image: img) {
-                        await MainActor.run {
-                            if i < self.tracks.count {
-                                self.tracks[i].artworkData = upgraded
-                            }
-                        }
-                        changed = true
-                    }
+                   img.size.width < 1800 || img.size.height < 1800,
+                   let upgraded = ArtworkProcessor.processTo2000x2000(image: img) {
+                    updatedTracks.append((track.id, upgraded))
                 }
             }
-            for i in self.albums.indices {
-                if let data = self.albums[i].artworkData,
+
+            var updatedAlbums: [(UUID, Data)] = []
+            for album in albumsSnapshot {
+                if let data = album.artworkData,
                    let img = UIImage(data: data),
-                   img.size.width < 1800 || img.size.height < 1800 {
-                    if let upgraded = ArtworkProcessor.processTo2000x2000(image: img) {
-                        await MainActor.run {
-                            if i < self.albums.count {
-                                self.albums[i].artworkData = upgraded
-                            }
-                        }
-                        changed = true
-                    }
+                   img.size.width < 1800 || img.size.height < 1800,
+                   let upgraded = ArtworkProcessor.processTo2000x2000(image: img) {
+                    updatedAlbums.append((album.id, upgraded))
                 }
             }
-            if changed {
+
+            if !updatedTracks.isEmpty || !updatedAlbums.isEmpty {
+                let tracksToApply = updatedTracks
+                let albumsToApply = updatedAlbums
                 await MainActor.run {
+                    for (trackID, upgraded) in tracksToApply {
+                        if let idx = self.tracks.firstIndex(where: { $0.id == trackID }) {
+                            self.tracks[idx].artworkData = upgraded
+                        }
+                    }
+                    for (albumID, upgraded) in albumsToApply {
+                        if let idx = self.albums.firstIndex(where: { $0.id == albumID }) {
+                            self.albums[idx].artworkData = upgraded
+                        }
+                    }
                     self.save()
                 }
             }
@@ -176,7 +295,7 @@ final class LibraryStore: ObservableObject {
     func save() {
         saveWorkItem?.cancel()
         let fileURL = libraryFileURL
-        let storage = StorageData(albums: albums, tracks: tracks, playlists: playlists)
+        let storage = StorageData(albums: albums, tracks: tracks, playlists: playlists, videos: videos)
 
         let item = DispatchWorkItem {
             do {
@@ -194,7 +313,7 @@ final class LibraryStore: ObservableObject {
     func saveImmediate() {
         saveWorkItem?.cancel()
         let fileURL = libraryFileURL
-        let storage = StorageData(albums: albums, tracks: tracks, playlists: playlists)
+        let storage = StorageData(albums: albums, tracks: tracks, playlists: playlists, videos: videos)
         saveQueue.sync {
             do {
                 let encoded = try JSONEncoder().encode(storage)
@@ -202,6 +321,53 @@ final class LibraryStore: ObservableObject {
             } catch {
                 print("Ошибка немедленного сохранения library.json: \(error.localizedDescription)")
             }
+        }
+    }
+
+    // MARK: - Добавление и управление видео
+    func addVideo(_ newVideo: Track) {
+        var video = newVideo
+        video.isVideo = true
+        if let existingIndex = videos.firstIndex(where: { $0.id == video.id }) {
+            videos[existingIndex] = video
+        } else {
+            videos.insert(video, at: 0)
+        }
+        save()
+    }
+
+    func updateVideo(_ updatedVideo: Track) {
+        var videoToSave = updatedVideo
+        videoToSave.isVideo = true
+        let trimmedTitle = videoToSave.title.trimmingCharacters(in: .whitespacesAndNewlines)
+        videoToSave.title = trimmedTitle.isEmpty ? "Без названия" : trimmedTitle
+        let trimmedArtist = videoToSave.artist.trimmingCharacters(in: .whitespacesAndNewlines)
+        videoToSave.artist = trimmedArtist.isEmpty ? "YouTube" : trimmedArtist
+
+        if let idx = videos.firstIndex(where: { $0.id == videoToSave.id }) {
+            videos[idx] = videoToSave
+        }
+        save()
+
+        DispatchQueue.main.async {
+            PlayerViewModel.shared.updateTrackMetadata(videoToSave)
+        }
+    }
+
+    func deleteVideo(_ video: Track) {
+        let docs = fileManager.urls(for: .documentDirectory, in: .userDomainMask)[0]
+        let fileURL = docs.appendingPathComponent(video.relativeFilePath)
+        let parentDir = fileURL.deletingLastPathComponent()
+        try? fileManager.removeItem(at: fileURL)
+        if parentDir.lastPathComponent == video.id.uuidString {
+            try? fileManager.removeItem(at: parentDir)
+        }
+
+        videos.removeAll { $0.id == video.id }
+        save()
+
+        DispatchQueue.main.async {
+            PlayerViewModel.shared.removeQueueTrack(withID: video.id)
         }
     }
 
@@ -244,6 +410,10 @@ final class LibraryStore: ObservableObject {
 
     // MARK: - Обновление метаданных трека
     func updateTrack(_ updatedTrack: Track) {
+        if updatedTrack.isVideo {
+            updateVideo(updatedTrack)
+            return
+        }
         var trackToSave = updatedTrack
 
         // Валидация входных значений
@@ -321,12 +491,14 @@ final class LibraryStore: ObservableObject {
             albums[albumIdx].artworkData = artwork
         }
 
+        var candidateCoversToCleanup: [String] = []
+
         // Обновление анимированной обложки альбома
         let oldAnimated = albums[albumIdx].animatedCoverFileName
         if oldAnimated != newAnimatedCoverFileName {
             albums[albumIdx].animatedCoverFileName = newAnimatedCoverFileName
             if let old = oldAnimated {
-                AnimatedCoverManager.shared.deleteCoverFileIfUnused(fileName: old, in: self)
+                candidateCoversToCleanup.append(old)
             }
         }
 
@@ -341,7 +513,7 @@ final class LibraryStore: ObservableObject {
                     let oldTrackCover = albums[albumIdx].tracks[trackIdx].animatedCoverFileName
                     albums[albumIdx].tracks[trackIdx].animatedCoverFileName = newAnimatedCoverFileName
                     if let old = oldTrackCover, old != newAnimatedCoverFileName {
-                        AnimatedCoverManager.shared.deleteCoverFileIfUnused(fileName: old, in: self)
+                        candidateCoversToCleanup.append(old)
                     }
                 }
 
@@ -358,7 +530,7 @@ final class LibraryStore: ObservableObject {
                 let oldTrackCover = albums[albumIdx].tracks[trackIdx].animatedCoverFileName
                 albums[albumIdx].tracks[trackIdx].animatedCoverFileName = newAnimatedCoverFileName
                 if let old = oldTrackCover, old != newAnimatedCoverFileName {
-                    AnimatedCoverManager.shared.deleteCoverFileIfUnused(fileName: old, in: self)
+                    candidateCoversToCleanup.append(old)
                 }
                 let trackID = albums[albumIdx].tracks[trackIdx].id
                 if let globalIdx = tracks.firstIndex(where: { $0.id == trackID }) {
@@ -370,7 +542,18 @@ final class LibraryStore: ObservableObject {
             }
         }
 
+        scheduleCoverCleanup(candidateCoversToCleanup)
         save()
+    }
+
+    private func scheduleCoverCleanup(_ fileNames: [String]) {
+        let unique = Array(Set(fileNames.filter { !$0.isEmpty }))
+        guard !unique.isEmpty else { return }
+        Task { @MainActor in
+            for name in unique {
+                AnimatedCoverManager.shared.deleteCoverFileIfUnused(fileName: name, in: self)
+            }
+        }
     }
 
     // MARK: - Сброс метаданных трека к исходным данным из файла
@@ -390,14 +573,14 @@ final class LibraryStore: ObservableObject {
 
     // MARK: - Удаление данных
     func deleteTrack(_ track: Track) {
+        if track.isVideo {
+            deleteVideo(track)
+            return
+        }
         // Удаляем физический аудиофайл из Documents/Library/Music
         let docs = fileManager.urls(for: .documentDirectory, in: .userDomainMask)[0]
         let fileURL = docs.appendingPathComponent(track.relativeFilePath)
         try? fileManager.removeItem(at: fileURL)
-
-        if let cover = track.animatedCoverFileName {
-            AnimatedCoverManager.shared.deleteCoverFileIfUnused(fileName: cover, in: self)
-        }
 
         // Удаляем из общего списка
         tracks.removeAll { $0.id == track.id }
@@ -415,6 +598,10 @@ final class LibraryStore: ObservableObject {
         // Удаляем опустевшие альбомы
         albums.removeAll { $0.tracks.isEmpty }
 
+        if let cover = track.animatedCoverFileName {
+            scheduleCoverCleanup([cover])
+        }
+
         save()
 
         DispatchQueue.main.async {
@@ -424,25 +611,31 @@ final class LibraryStore: ObservableObject {
 
     func deleteAlbum(_ album: Album) {
         let docs = fileManager.urls(for: .documentDirectory, in: .userDomainMask)[0]
-
+        var coverCandidates: [String] = []
         if let cover = album.animatedCoverFileName {
-            AnimatedCoverManager.shared.deleteCoverFileIfUnused(fileName: cover, in: self)
+            coverCandidates.append(cover)
         }
 
         // Удаляем аудиофайлы всех треков альбома
+        let albumTrackIDs = Set(album.tracks.map { $0.id })
         for track in album.tracks {
             let fileURL = docs.appendingPathComponent(track.relativeFilePath)
             try? fileManager.removeItem(at: fileURL)
             if let cover = track.animatedCoverFileName {
-                AnimatedCoverManager.shared.deleteCoverFileIfUnused(fileName: cover, in: self)
+                coverCandidates.append(cover)
             }
-            tracks.removeAll { $0.id == track.id }
             DispatchQueue.main.async {
                 PlayerViewModel.shared.removeQueueTrack(withID: track.id)
             }
         }
 
+        tracks.removeAll { albumTrackIDs.contains($0.id) }
+        for i in 0..<playlists.count {
+            playlists[i].trackIDs.removeAll { albumTrackIDs.contains($0) }
+        }
         albums.removeAll { $0.id == album.id }
+
+        scheduleCoverCleanup(coverCandidates)
         save()
     }
 
@@ -451,7 +644,9 @@ final class LibraryStore: ObservableObject {
         let musicDir = docs.appendingPathComponent("Library/Music", isDirectory: true)
         try? fileManager.removeItem(at: musicDir)
 
-        AnimatedCoverManager.shared.clearAllCovers(in: self)
+        Task { @MainActor in
+            AnimatedCoverManager.shared.clearAllCovers(in: self)
+        }
 
         tracks.removeAll()
         albums.removeAll()

@@ -124,9 +124,10 @@ struct EditTrackView: View {
                     Text("Статичная обложка")
                 }
 
-                // MARK: - Анимированная обложка
-                Section {
-                    if isProcessingVideo {
+                // MARK: - Анимированная обложка (только для аудиотреков)
+                if !track.isVideo {
+                    Section {
+                        if isProcessingVideo {
                         VStack(alignment: .leading, spacing: 8) {
                             HStack {
                                 ProgressView()
@@ -208,89 +209,94 @@ struct EditTrackView: View {
                             .font(.caption)
                             .foregroundStyle(.red)
                     }
-                } header: {
-                    Text("Анимированная обложка (Apple Music)")
-                } footer: {
-                    Text("Поддерживаются форматы MP4, MOV и GIF. Видео будет автоматически кадрировано в квадрат 720×720 и обрезано до 15 секунд без звука.")
+                    } header: {
+                        Text("Анимированная обложка (Apple Music)")
+                    } footer: {
+                        Text("Поддерживаются форматы MP4, MOV и GIF. Видео будет автоматически кадрировано в квадрат 720×720 и обрезано до 15 секунд без звука.")
+                    }
                 }
 
                 // MARK: - Основные сведения
                 Section {
                     VStack(alignment: .leading, spacing: 4) {
-                        Text("Название трека")
+                        Text(track.isVideo ? "Название видео" : "Название трека")
                             .font(.caption)
                             .foregroundStyle(.secondary)
-                        TextField("Название трека", text: $title)
+                        TextField(track.isVideo ? "Название видео" : "Название трека", text: $title)
                             .font(.body)
                     }
 
                     VStack(alignment: .leading, spacing: 4) {
-                        Text("Исполнитель")
+                        Text(track.isVideo ? "Автор / канал" : "Исполнитель")
                             .font(.caption)
                             .foregroundStyle(.secondary)
-                        TextField("Исполнитель", text: $artist)
+                        TextField(track.isVideo ? "Автор / канал" : "Исполнитель", text: $artist)
                             .font(.body)
                     }
 
-                    VStack(alignment: .leading, spacing: 4) {
-                        Text("Альбом")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                        TextField("Альбом", text: $albumName)
-                            .font(.body)
-                    }
+                    if !track.isVideo {
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text("Альбом")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                            TextField("Альбом", text: $albumName)
+                                .font(.body)
+                        }
 
-                    // Подсказки существующих альбомов
-                    if !matchingAlbumTitles.isEmpty {
-                        DisclosureGroup("Существующие альбомы (\(matchingAlbumTitles.count))") {
-                            ForEach(matchingAlbumTitles, id: \.self) { existingTitle in
-                                Button(action: {
-                                    albumName = existingTitle
-                                }) {
-                                    HStack {
-                                        Image(systemName: "square.stack")
-                                            .font(.caption)
-                                            .foregroundStyle(.secondary)
-                                        Text(existingTitle)
-                                            .font(.subheadline)
-                                            .foregroundStyle(.primary)
-                                        Spacer()
+                        // Подсказки существующих альбомов
+                        if !matchingAlbumTitles.isEmpty {
+                            DisclosureGroup("Существующие альбомы (\(matchingAlbumTitles.count))") {
+                                ForEach(matchingAlbumTitles, id: \.self) { existingTitle in
+                                    Button(action: {
+                                        albumName = existingTitle
+                                    }) {
+                                        HStack {
+                                            Image(systemName: "square.stack")
+                                                .font(.caption)
+                                                .foregroundStyle(.secondary)
+                                            Text(existingTitle)
+                                                .font(.subheadline)
+                                                .foregroundStyle(.primary)
+                                            Spacer()
+                                        }
                                     }
+                                    .padding(.vertical, 2)
                                 }
-                                .padding(.vertical, 2)
+                            }
+                        }
+
+                        Stepper(value: $trackNumber, in: 1...999) {
+                            HStack {
+                                Text("Номер трека")
+                                Spacer()
+                                Text("\(trackNumber)")
+                                    .fontWeight(.medium)
+                                    .foregroundStyle(.secondary)
                             }
                         }
                     }
-
-                    Stepper(value: $trackNumber, in: 1...999) {
-                        HStack {
-                            Text("Номер трека")
-                            Spacer()
-                            Text("\(trackNumber)")
-                                .fontWeight(.medium)
-                                .foregroundStyle(.secondary)
-                        }
-                    }
                 } header: {
-                    Text("Сведения о песне")
+                    Text(track.isVideo ? "Сведения о видео" : "Сведения о песне")
                 } footer: {
                     if !isTitleValid {
-                        Text("Название трека не может быть пустым.")
+                        Text(track.isVideo ? "Название видео не может быть пустым." : "Название трека не может быть пустым.")
                             .foregroundStyle(.red)
                     }
                 }
 
-                // MARK: - Сброс к исходным данным
-                Section {
-                    Button(action: { showResetAlert = true }) {
-                        HStack {
-                            Image(systemName: "arrow.counterclockwise")
-                            Text("Вернуть исходные данные")
+                // MARK: - Сброс к исходным данным (для аудиотреков)
+                if !track.isVideo {
+                    Section {
+                        Button(action: { showResetAlert = true }) {
+                            HStack {
+                                Image(systemName: "arrow.counterclockwise")
+                                Text("Вернуть исходные данные")
+                            }
+                            .foregroundStyle(.orange)
                         }
-                        .foregroundStyle(.orange)
+                    } footer: {
+                        Text("Восстанавливает название, исполнителя и альбом из исходных тегов аудиофайла на диске.")
                     }
-                } footer: {
-                    Text("Восстанавливает название, исполнителя и альбом из исходных тегов аудиофайла на диске.")
                 }
             }
             .navigationTitle("Сведения")

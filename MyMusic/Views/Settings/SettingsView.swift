@@ -6,6 +6,7 @@ struct SettingsView: View {
     @ObservedObject var playerVM = PlayerViewModel.shared
     @ObservedObject private var themeManager = ThemeManager.shared
     @ObservedObject private var coverManager = AnimatedCoverManager.shared
+    @ObservedObject private var audioEngine = AudioEngineManager.shared
 
     @State private var diskUsageString: String = "Вычисление…"
     @State private var showClearConfirmation: Bool = false
@@ -109,6 +110,73 @@ struct SettingsView: View {
                         }
                     }
                     .padding(.vertical, 4)
+                }
+
+                // MARK: - Секция «Фон плеера»
+                Section {
+                    Toggle("Градиент от обложки", isOn: $themeManager.isPlayerGradientEnabled)
+
+                    if themeManager.isPlayerGradientEnabled {
+                        VStack(alignment: .leading, spacing: 6) {
+                            HStack {
+                                Text("Насыщенность градиента")
+                                Spacer()
+                                Text("\(Int(round(themeManager.playerGradientIntensity * 100)))%")
+                                    .foregroundStyle(.secondary)
+                                    .monospacedDigit()
+                            }
+
+                            Slider(
+                                value: $themeManager.playerGradientIntensity,
+                                in: 0.20...1.40,
+                                step: 0.05
+                            )
+                            .tint(themeManager.accentColor)
+                        }
+                        .padding(.vertical, 2)
+
+                        Toggle("Плавное движение фона", isOn: $themeManager.isPlayerGradientMotionEnabled)
+                    }
+                } header: {
+                    Text("Фон плеера")
+                } footer: {
+                    Text("Регулирует яркость и переливание размытого градиента под обложкой в полноэкранном плеере. Можно полностью отключить для строгого тёмного фона.")
+                }
+
+                // MARK: - Секция «Плавный переход треков (Crossfade)»
+                Section {
+                    Toggle("Плавный переход (Crossfade)", isOn: Binding(
+                        get: { audioEngine.isCrossfadeEnabled },
+                        set: { enabled in
+                            withAnimation {
+                                audioEngine.crossfadeDuration = enabled ? 0.7 : 0.0
+                            }
+                        }
+                    ))
+
+                    if audioEngine.isCrossfadeEnabled {
+                        VStack(alignment: .leading, spacing: 6) {
+                            HStack {
+                                Text("Длительность перехода")
+                                Spacer()
+                                Text(String(format: "%.1f с", audioEngine.crossfadeDuration))
+                                    .foregroundStyle(.secondary)
+                                    .monospacedDigit()
+                            }
+
+                            Slider(
+                                value: $audioEngine.crossfadeDuration,
+                                in: 0.5...12.0,
+                                step: 0.1
+                            )
+                            .tint(themeManager.accentColor)
+                        }
+                        .padding(.vertical, 2)
+                    }
+                } header: {
+                    Text("Переход между треками")
+                } footer: {
+                    Text("Конец текущего трека плавно накладывается на начало следующего. Работает при автопереходе и переключении треков.")
                 }
 
                 // MARK: - Секция «Анимированные обложки»

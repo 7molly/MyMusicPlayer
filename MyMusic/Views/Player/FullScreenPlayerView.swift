@@ -1,9 +1,10 @@
 import SwiftUI
 import MediaPlayer
 import AVKit
+import UIKit
 
 /// Калькулятор эталонных координат и пропорций экрана (база: Apple Music на iPhone 8 Plus, 414×736 pt)
-struct PlayerLayoutCalculator {
+struct PlayerLayoutCalculator: Equatable {
     let screenW: CGFloat
     let screenH: CGFloat
     let topInset: CGFloat
@@ -13,34 +14,34 @@ struct PlayerLayoutCalculator {
     let vScale: CGFloat
     let hasNotch: Bool
 
-    /// Кэшированная раскладка экрана для исключения пересчётов GeometryReader на каждом кадре (60 fps)
-    static let standard: PlayerLayoutCalculator = {
-        let screen = UIScreen.main.bounds.size
-        let insets = (UIApplication.shared.connectedScenes.first as? UIWindowScene)?.windows.first?.safeAreaInsets ?? .zero
-        return PlayerLayoutCalculator(screenSize: screen, safeAreaInsets: insets)
-    }()
+    /// Актуальная системная раскладка экрана
+    static var standard: PlayerLayoutCalculator {
+        let windowScene = UIApplication.shared.connectedScenes
+            .compactMap { $0 as? UIWindowScene }
+            .first
+        let keyWindow = windowScene?.windows.first(where: { $0.isKeyWindow }) ?? windowScene?.windows.first
+        let screenSize = keyWindow?.bounds.size ?? UIScreen.main.bounds.size
+        let insets = keyWindow?.safeAreaInsets ?? .zero
+        return PlayerLayoutCalculator(screenSize: screenSize, safeAreaInsets: insets)
+    }
 
     init(screenSize: CGSize, safeAreaInsets: UIEdgeInsets) {
-        self.screenW = screenSize.width
-        self.screenH = screenSize.height
+        self.screenW = max(1.0, screenSize.width)
+        self.screenH = max(1.0, screenSize.height)
         self.topInset = safeAreaInsets.top
         self.bottomInset = safeAreaInsets.bottom
-        self.hasNotch = safeAreaInsets.top > 24
+        self.hasNotch = safeAreaInsets.top > 24.0
 
         // Масштаб ширины от эталона 414 pt
-        self.scale = screenSize.width / 414.0
+        self.scale = self.screenW / 414.0
 
         if hasNotch {
-            let availableH = screenH - topInset - bottomInset
+            let availableH = self.screenH - topInset - bottomInset
             let refAvailableH: CGFloat = 716.0
             self.vScale = max(0.95, availableH / refAvailableH)
         } else {
-            self.vScale = screenH / 736.0
+            self.vScale = self.screenH / 736.0
         }
-    }
-
-    init(geometry: GeometryProxy) {
-        self.init(screenSize: geometry.size, safeAreaInsets: UIEdgeInsets(top: geometry.safeAreaInsets.top, left: 0, bottom: geometry.safeAreaInsets.bottom, right: 0))
     }
 
     func s(_ val: CGFloat) -> CGFloat { val * scale }
@@ -62,22 +63,41 @@ struct PlayerLayoutCalculator {
         s(362)
     }
 
-    // MARK: - Геометрия дока и смещения карточки (Apple Music 60 fps)
+    // MARK: - Геометрия дока и смещения карточки
     var miniPlayerH: CGFloat { 60.0 }
     var tabBarH: CGFloat { 56.0 }
+    var dockBottomPadding: CGFloat { max(10.0, bottomInset) }
 
-    /// Верхний край мини-плеера на экране (от верхней границы экрана)
-    var topOfMiniPlayer: CGFloat {
-        screenH - bottomInset - 8.0 - tabBarH - 8.0 - miniPlayerH // screenH - bottomInset - 132.0
+    /// Прямоугольник плавающего TabBar на экране
+    var tabBarRect: CGRect {
+        let w = screenW - 32.0
+        return CGRect(
+            x: 16.0,
+            y: screenH - dockBottomPadding - tabBarH,
+            width: w,
+            height: tabBarH
+        )
     }
 
-    /// Максимальное смещение карточки вниз: в точности до верхнего края мини-плеера
-    var cardMaxOffsetY: CGFloat {
-        topOfMiniPlayer
+    /// Прямоугольник плавающего мини-плеера на экране
+    var miniPlayerRect: CGRect {
+        let horizontalInset: CGFloat = 26.0
+        return CGRect(
+            x: horizontalInset,
+            y: tabBarRect.minY - 8.0 - miniPlayerH,
+            width: screenW - horizontalInset * 2.0,
+            height: miniPlayerH
+        )
     }
 
-    /// Фрейм обложки внутри карточки при t = 1 (полноэкранный плеер)
-    var fullArtworkCardFrame: CGRect {
+    /// Прямоугольник обложки мини-плеера в глобальных координатах экрана
+    var miniArtworkScreenFrame: CGRect {
+        let mini = miniPlayerRect
+        return CGRect(x: mini.minX + 14.0, y: mini.minY + 8.0, width: 44.0, height: 44.0)
+    }
+
+    /// Прямоугольник обложки полноэкранного плеера в глобальных координатах экрана
+    var fullArtworkScreenFrame: CGRect {
         let size = artworkSize
         return CGRect(
             x: x(207) - size / 2.0,
@@ -86,19 +106,23 @@ struct PlayerLayoutCalculator {
             height: size
         )
     }
-
-    /// Фрейм обложки внутри карточки при t = 0 (мини-плеер)
-    var miniArtworkCardFrame: CGRect {
-        // x = 16 (padding MainTabView) + 10 (padding MiniPlayer) + 14 (padding HStack) = 40.0 pt
-        // y = 8.0 pt от верхнего края мини-плеера (верхний край карточки при t=0 совпадает с мини-плеером)
-        return CGRect(x: 40.0, y: 8.0, width: 44.0, height: 44.0)
-    }
 }
 
-// MARK: - Линейная интерполяция для 60 FPS переходов
+// MARK: - Математические утилиты интерполяции
 @inline(__always)
 func lerp(_ a: CGFloat, _ b: CGFloat, _ t: CGFloat) -> CGFloat {
     a + (b - a) * t
+}
+
+@inline(__always)
+func clamp(_ value: CGFloat, _ minVal: CGFloat = 0.0, _ maxVal: CGFloat = 1.0) -> CGFloat {
+    min(max(value, minVal), maxVal)
+}
+
+@inline(__always)
+func smoothstep(_ edge0: CGFloat, _ edge1: CGFloat, _ x: CGFloat) -> CGFloat {
+    let p = clamp((x - edge0) / (edge1 - edge0))
+    return p * p * (3.0 - 2.0 * p)
 }
 
 @inline(__always)
@@ -111,71 +135,120 @@ func lerpRect(_ r1: CGRect, _ r2: CGRect, _ t: CGFloat) -> CGRect {
     )
 }
 
-// MARK: - Глобальное состояние раскрытия плеера (Один источник правды: expansion 0...1)
-final class PlayerSheetState: ObservableObject {
-    static let shared = PlayerSheetState()
-
-    /// Текущий прогресс раскрытия: 0.0 (свёрнут в мини-плеер) ... 1.0 (полностью развёрнут)
-    @Published var expansion: CGFloat = 0.0
-
-    /// Флаг выполнения программной анимации пружины (во время неё жесты блокируются)
-    @Published var isAnimating: Bool = false
-
-    private init() {}
-
-    /// Плавная анимация к целевому состоянию с эталонной пружиной Apple Music
-    func animate(to target: CGFloat, completion: (() -> Void)? = nil) {
-        let clampedTarget = min(max(target, 0.0), 1.0)
-        guard !isAnimating else { return }
-
-        isAnimating = true
-        AudioEngineManager.shared.isTransitioning = true
-
-        withAnimation(.spring(response: 0.42, dampingFraction: 0.88)) {
-            self.expansion = clampedTarget
-        }
-
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.44) {
-            self.isAnimating = false
-            AudioEngineManager.shared.isTransitioning = false
-            AudioEngineManager.shared.updateCurrentTime()
-            PlayerViewModel.shared.showFullScreenPlayer = (clampedTarget > 0.5)
-            completion?()
-        }
-    }
-
-    /// Прямая установка значения во время интерактивного жеста (без анимации)
-    func setDirect(_ value: CGFloat) {
-        guard !isAnimating else { return }
-        if !AudioEngineManager.shared.isTransitioning {
-            AudioEngineManager.shared.isTransitioning = true
-        }
-        self.expansion = min(max(value, 0.0), 1.0)
-    }
-
-    /// Завершение жеста смахивания полноэкранного плеера вниз
-    func endDrag(translationH: CGFloat, predictedH: CGFloat) {
-        guard !isAnimating else { return }
-        let target: CGFloat = (translationH > 120.0 || predictedH > 300.0) ? 0.0 : 1.0
-        animate(to: target)
-    }
-
-    /// Завершение жеста вытягивания мини-плеера вверх
-    func endDragUp(dy: CGFloat, predictedDy: CGFloat) {
-        guard !isAnimating else { return }
-        let target: CGFloat = (dy > 60.0 || predictedDy > 150.0) ? 1.0 : 0.0
-        animate(to: target)
+/// Плавное скругление карточки без изломов (14 pt в мини-плеере -> 28..40 pt при движении -> 0/40 pt у края)
+@inline(__always)
+func calculateCardCornerRadius(t: CGFloat, hasNotch: Bool) -> CGFloat {
+    if hasNotch {
+        return lerp(14.0, 40.0, t)
+    } else {
+        let midRadius = lerp(14.0, 28.0, smoothstep(0.0, 0.88, t))
+        let dockBlend = smoothstep(0.88, 1.0, t)
+        return lerp(midRadius, 0.0, dockBlend)
     }
 }
 
-/// Полноэкранный плеер в аутентичном стиле Apple Music (iOS 16+)
-/// Точная копия нативного плеера Apple Music один в один
+// MARK: - Координатор состояния полноэкранного плеера
+/// Лёгкий координатор, связывающий SwiftUI-интерфейс и нативный 60/120 FPS контроллер перехода.
+/// Не публикует покадровые значения t, благодаря чему SwiftUI не перерисовывается во время анимации.
+@MainActor
+final class PlayerSheetState: ObservableObject {
+    static let shared = PlayerSheetState()
+
+    /// Логическое состояние: плеер полностью открыт и зафиксирован
+    @Published fileprivate(set) var isExpanded: Bool = false
+
+    /// Идёт ли интерактивный жест или анимация пружины (блокирует тяжелую фоновую видеообложку/дрейф)
+    @Published fileprivate(set) var isTransitioning: Bool = false
+
+    /// Актуальная раскладка контейнера (обновляется из viewDidLayoutSubviews UIKit-контейнера)
+    @Published var layout: PlayerLayoutCalculator = .standard
+
+    /// Непубликуемый флаг удержания скруббера/громкости для защиты от случайного перехвата панорамированием
+    var isSliderInteracting: Bool = false
+
+    /// Коллбэки в нативный UIKit-контроллер
+    var onAnimateRequest: ((_ target: CGFloat, _ initialVelocity: CGFloat?) -> Void)?
+    var onSettleRequest: (() -> Void)?
+
+    private init() {}
+
+    func animate(to target: CGFloat, initialVelocity: CGFloat? = nil) {
+        onAnimateRequest?(clamp(target), initialVelocity)
+    }
+
+    func open() {
+        animate(to: 1.0, initialVelocity: 0.0)
+    }
+
+    func close() {
+        animate(to: 0.0, initialVelocity: 0.0)
+    }
+
+    func settleIfNeeded() {
+        onSettleRequest?()
+    }
+
+    func updateTransitionState(expanded: Bool, transitioning: Bool) {
+        if self.isExpanded != expanded {
+            self.isExpanded = expanded
+        }
+        if self.isTransitioning != transitioning {
+            self.isTransitioning = transitioning
+        }
+        AudioEngineManager.shared.isTransitioning = transitioning
+        if !transitioning {
+            AudioEngineManager.shared.updateCurrentTime()
+            if PlayerViewModel.shared.showFullScreenPlayer != expanded {
+                PlayerViewModel.shared.showFullScreenPlayer = expanded
+            }
+        }
+    }
+}
+
+// MARK: - Хост фона и заголовка карточки для нативного контейнера перехода
+struct PlayerBackdropHostView: View {
+    @ObservedObject private var playerVM = PlayerViewModel.shared
+    @ObservedObject private var sheetState = PlayerSheetState.shared
+    @EnvironmentObject private var libraryStore: LibraryStore
+
+    var body: some View {
+        BlurredArtworkBackground(
+            trackId: playerVM.currentTrack?.id,
+            artworkData: playerVM.currentArtworkData ?? playerVM.currentTrack?.resolvedArtworkData(in: libraryStore),
+            isMoving: sheetState.isExpanded && !sheetState.isTransitioning
+        )
+        .ignoresSafeArea()
+    }
+}
+
+struct PlayerMiniHeaderHostView: View {
+    @ObservedObject private var playerVM = PlayerViewModel.shared
+    @EnvironmentObject private var libraryStore: LibraryStore
+
+    var body: some View {
+        if let track = playerVM.currentTrack {
+            MiniPlayerHeaderContent(
+                track: track,
+                artworkImage: playerVM.currentMiniArtworkImage,
+                artworkData: playerVM.currentArtworkData ?? track.resolvedArtworkData(in: libraryStore),
+                isPlaying: playerVM.isPlaying,
+                showArtwork: false,
+                isInteractive: false,
+                onTogglePlayPause: {},
+                onPlayNext: {}
+            )
+            .background(Color.clear)
+            .ignoresSafeArea()
+        }
+    }
+}
+
+// MARK: - Контент управления полноэкранного плеера (размещается в нативном контейнере с нулевыми перерисовками при жесте)
 struct FullScreenPlayerView: View {
     @ObservedObject var playerVM = PlayerViewModel.shared
     @ObservedObject var sheetState = PlayerSheetState.shared
-    @ObservedObject private var coverManager = AnimatedCoverManager.shared
+    @ObservedObject private var themeManager = ThemeManager.shared
     @EnvironmentObject private var libraryStore: LibraryStore
-    @Environment(\.scenePhase) private var scenePhase
 
     var onClose: () -> Void
 
@@ -183,132 +256,37 @@ struct FullScreenPlayerView: View {
     @State private var showEditTrackSheet: Bool = false
     @State private var showQueueSheet: Bool = false
     @State private var showDeleteConfirmation: Bool = false
-    @State private var showSoundCloudSheet: Bool = false
     @State private var showAddToPlaylistSheet: Bool = false
     @State private var showSpeedAndPitchSheet: Bool = false
+    @State private var showGradientSheet: Bool = false
+    @State private var showFullScreenVideo: Bool = false
     @State private var targetAlbum: Album? = nil
 
     var body: some View {
-        let layout = PlayerLayoutCalculator.standard
-        let screenH = layout.screenH
-        let maxOffset = layout.cardMaxOffsetY
-
-        // t = expansion: 0 (свёрнут) ... 1 (развёрнут)
-        let t = min(max(sheetState.expansion, 0.0), 1.0)
-
-        // 1. Карточка плеера:
-        // В момент нажатия верхний край карточки совпадает с верхним краем мини-плеера
-        // offsetY = (1 − t) × topOfMiniPlayer
-        let cardOffsetY = (1.0 - t) * maxOffset
-
-        // Скругление углов = 38 × (1 − t), стиль .continuous
-        let cardRadius = 38.0 * (1.0 - t)
-
-        // Содержимое карточки проявляется только во второй половине: clamp((t − 0.55) / 0.45, 0, 1)
-        let controlsOpacity = min(max((t - 0.55) / 0.45, 0.0), 1.0)
-
-        // 2. Обложка лежит ВНУТРИ карточки и едет вместе с ней:
-        // frame = lerp(miniCardFrame, fullCardFrame, t)
-        let currentArtworkFrame = lerpRect(layout.miniArtworkCardFrame, layout.fullArtworkCardFrame, t)
-        let artworkCornerRadius = lerp(6.0, 12.0, t)
-
-        let isPausedInFull = !playerVM.isPlaying && t > 0.95
-        let playPauseScale: CGFloat = isPausedInFull ? 0.86 : 1.0
-
-        let animatedCoverURL = playerVM.currentTrack?.resolvedAnimatedCoverURL(in: libraryStore)
-        let showVideo = (t >= 0.99 && !sheetState.isAnimating && animatedCoverURL != nil && coverManager.canPlayAnimation)
+        let layout = sheetState.layout
 
         ZStack(alignment: .topLeading) {
-            // 1. Верхний захватчик (pill/capsule 36×5 pt)
+            // 1. Верхний захватчик (pill/capsule 36×5 pt с удобной зоной нажатия)
             grabberCapsule(layout: layout)
-                .opacity(controlsOpacity)
 
-            // 2. Обложка лежит ВНУТРИ карточки и едет вместе с ней (единый слой, без рассинхрона)
-            ZStack {
-                ArtworkView(
-                    data: playerVM.currentTrack?.resolvedArtworkData(in: libraryStore),
-                    cornerRadius: artworkCornerRadius,
-                    targetPixelSize: 800,
-                    placeholderBackground: Color(white: 0.18),
-                    placeholderSymbolColor: Color.white.opacity(0.60)
-                )
-                .id(playerVM.currentTrack?.id)
+            // 2. Название, исполнитель и круглая кнопка меню «•••»
+            trackMetadataSection(layout: layout)
 
-                if showVideo, let url = animatedCoverURL {
-                    AnimatedCoverPlayerView(
-                        url: url,
-                        cornerRadius: artworkCornerRadius,
-                        isPlaying: playerVM.isPlaying
-                    )
-                    .transition(.opacity)
-                }
-            }
-            .frame(width: currentArtworkFrame.width, height: currentArtworkFrame.height)
-            .scaleEffect(playPauseScale)
-            .animation(.spring(response: 0.42, dampingFraction: 0.88), value: playerVM.isPlaying)
-            .shadow(
-                color: Color.black.opacity(lerp(0.18, 0.30, t)),
-                radius: lerp(4.0, 14.0, t),
-                x: 0,
-                y: lerp(2.0, 7.0, t)
-            )
-            .position(
-                x: currentArtworkFrame.midX,
-                y: currentArtworkFrame.midY
-            )
+            // 3. Прогресс-бар и метки времени (изолирован от перерисовок)
+            IsolatedScrubberSection(layout: layout)
 
-            // Контролы, которые плавно проявляются во второй половине анимации: clamp((t − 0.55) / 0.45, 0, 1)
-            Group {
-                // 3. Название, исполнитель и круглая кнопка меню «•••»
-                trackMetadataSection(layout: layout)
+            // 4. Кнопки воспроизведения: назад, play/pause, вперёд
+            controlsSection(layout: layout)
 
-                // 4. Прогресс-бар и метки времени (изолирован от частых перерисовок плеера)
-                IsolatedScrubberSection(layout: layout)
+            // 5. Ползунок громкости со значками динамиков
+            volumeSection(layout: layout)
 
-                // 5. Кнопки воспроизведения: назад, play/pause, вперёд
-                controlsSection(layout: layout)
-
-                // 6. Ползунок громкости со значками динамиков
-                volumeSection(layout: layout)
-
-                // 7. Нижний ряд: цитата/тональность, AirPlay, очередь
-                bottomRowSection(layout: layout)
-            }
-            .compositingGroup()
-            .opacity(controlsOpacity)
+            // 6. Нижний ряд: избранное, AirPlay, очередь
+            bottomRowSection(layout: layout)
         }
-        .frame(width: layout.screenW, height: layout.screenH)
-        .background(
-            ZStack {
-                Color(red: 0.12, green: 0.12, blue: 0.14)
-                BlurredArtworkBackground(
-                    trackId: playerVM.currentTrack?.id,
-                    artworkData: playerVM.currentTrack?.resolvedArtworkData(in: libraryStore)
-                )
-            }
-        )
-        .clipShape(RoundedRectangle(cornerRadius: cardRadius, style: .continuous))
-        .offset(y: cardOffsetY)
-        .shadow(color: Color.black.opacity(0.30 * t), radius: 12, x: 0, y: 6)
-        .opacity(t > 0 ? 1.0 : 0.0)
-        .allowsHitTesting(t > 0.5 && !sheetState.isAnimating)
-        .gesture(
-            DragGesture(minimumDistance: 10)
-                .onChanged { value in
-                    guard !sheetState.isAnimating else { return }
-                    if value.translation.height > 0 && abs(value.translation.height) > abs(value.translation.width) {
-                        let dragProgress = min(max(value.translation.height / (screenH * 0.6), 0.0), 1.0)
-                        sheetState.setDirect(1.0 - dragProgress)
-                    }
-                }
-                .onEnded { value in
-                    guard !sheetState.isAnimating else { return }
-                    let translationH = value.translation.height
-                    let predictedH = value.predictedEndTranslation.height
-                    sheetState.endDrag(translationH: translationH, predictedH: predictedH)
-                }
-        )
+        .frame(width: layout.screenW, height: layout.screenH, alignment: .topLeading)
         .ignoresSafeArea()
+        .environment(\.colorScheme, .dark)
         // Модальное окно редактирования трека
         .sheet(isPresented: $showEditTrackSheet) {
             if let track = playerVM.currentTrack {
@@ -323,7 +301,7 @@ struct FullScreenPlayerView: View {
         // Модальное окно перехода к альбому
         .sheet(item: $targetAlbum) { album in
             NavigationStack {
-                AlbumDetailView(album: album)
+                AlbumDetailView(album: album, isPresentedInSheet: true)
                     .toolbar {
                         ToolbarItem(placement: .cancellationAction) {
                             Button("Закрыть") {
@@ -333,24 +311,26 @@ struct FullScreenPlayerView: View {
                     }
             }
         }
-        // Подтверждение удаления трека
-        .alert("Удалить из медиатеки?", isPresented: $showDeleteConfirmation) {
+        // Подтверждение удаления трека / видео
+        .alert(playerVM.currentTrack?.isVideo == true ? "Удалить видео?" : "Удалить из медиатеки?", isPresented: $showDeleteConfirmation) {
             Button("Удалить", role: .destructive) {
                 if let track = playerVM.currentTrack {
-                    libraryStore.deleteTrack(track)
-                    if playerVM.queue.isEmpty {
+                    let willBecomeEmpty = playerVM.queue.filter { $0.id != track.id }.isEmpty
+                    if willBecomeEmpty {
                         dismissPlayer()
                     }
+                    libraryStore.deleteTrack(track)
                 }
             }
             Button("Отмена", role: .cancel) {}
         } message: {
-            Text("Песня «\(playerVM.currentTrack?.title ?? "")» будет удалена из медиатеки приложения.")
+            Text(playerVM.currentTrack?.isVideo == true
+                 ? "Видео «\(playerVM.currentTrack?.title ?? "")» будет удалено с устройства."
+                 : "Песня «\(playerVM.currentTrack?.title ?? "")» будет удалена из медиатеки приложения.")
         }
-        // Модальное окно импорта из SoundCloud
-        .sheet(isPresented: $showSoundCloudSheet) {
-            SoundCloudImportSheet()
-                .environmentObject(libraryStore)
+        // Полноэкранный режим просмотра видео (по кнопке «На весь экран»)
+        .fullScreenCover(isPresented: $showFullScreenVideo) {
+            FullScreenVideoPlayerSheet()
         }
         // Модальное окно добавления в плейлист
         .sheet(isPresented: $showAddToPlaylistSheet) {
@@ -363,28 +343,20 @@ struct FullScreenPlayerView: View {
         .sheet(isPresented: $showSpeedAndPitchSheet) {
             SpeedAndPitchSheet()
         }
-        .onDisappear {
-            AnimatedCoverPlaybackCoordinator.shared.stopAndRelease()
-        }
-        .onChange(of: scenePhase) { phase in
-            if phase != .active {
-                AnimatedCoverPlaybackCoordinator.shared.stopAndRelease()
-            }
-        }
-        .onChange(of: sheetState.expansion) { exp in
-            if exp < 0.95 {
-                AnimatedCoverPlaybackCoordinator.shared.stopAndRelease()
-            }
+        // Компактная шторка настройки градиента фона плеера
+        .sheet(isPresented: $showGradientSheet) {
+            PlayerGradientSettingsSheet()
         }
     }
 
     // MARK: - Подкомпоненты раскладки
 
-    /// 2. Захватчик (capsule): ширина 36, высота 5, центр x=207, y=34.5, белый 35%
+    /// Захватчик (capsule): ширина 36, высота 5, центр x=207, y=34.5, белый 35%
     private func grabberCapsule(layout: PlayerLayoutCalculator) -> some View {
         Capsule()
             .fill(Color.white.opacity(0.35))
             .frame(width: layout.s(36), height: layout.s(5))
+            .frame(width: layout.s(76), height: layout.s(32))
             .contentShape(Rectangle())
             .onTapGesture {
                 onClose()
@@ -392,7 +364,7 @@ struct FullScreenPlayerView: View {
             .position(x: layout.x(207), y: layout.y(34.5))
     }
 
-    /// 4. Название трека, исполнитель и кнопка «•••»
+    /// Название трека, исполнитель и кнопка «•••»
     @ViewBuilder
     private func trackMetadataSection(layout: PlayerLayoutCalculator) -> some View {
         let maxW = layout.textMaxWidth
@@ -419,45 +391,121 @@ struct FullScreenPlayerView: View {
         // Кнопка «•••»: диаметр 28, центр x=368, y=478, полупрозрачный фон белый 20%
         Menu {
             if let track = playerVM.currentTrack {
-                let isFav = libraryStore.isTrackFavorite(track)
-                Button(action: {
-                    _ = libraryStore.toggleFavorite(for: track)
-                    UIImpactFeedbackGenerator(style: .medium).impactOccurred()
-                }) {
-                    Label(
-                        isFav ? "Удалить из избранного" : "Добавить в избранное",
-                        systemImage: isFav ? "heart.slash" : "heart"
-                    )
-                }
+                if track.isVideo {
+                    Button {
+                        showFullScreenVideo = true
+                    } label: {
+                        Label("На весь экран", systemImage: "arrow.up.left.and.arrow.down.right")
+                    }
 
-                Button(action: { showSpeedAndPitchSheet = true }) {
-                    Label("Тональность и скорость", systemImage: "slider.horizontal.2.square")
-                }
-
-                Button(action: { showEditTrackSheet = true }) {
-                    Label("Изменить информацию", systemImage: "pencil")
-                }
-
-                Button(action: { openCurrentAlbum() }) {
-                    Label("Перейти к альбому", systemImage: "square.stack")
+                    Divider()
+                } else {
+                    Button(action: { showAddToPlaylistSheet = true }) {
+                        Label("Добавить в плейлист…", systemImage: "music.note.list")
+                    }
                 }
 
                 Button(action: { playerVM.addToQueue(track) }) {
                     Label("Добавить в очередь", systemImage: "text.badge.plus")
                 }
 
-                Button(action: { showAddToPlaylistSheet = true }) {
-                    Label("Добавить в плейлист…", systemImage: "music.note.list")
+                if !track.isVideo {
+                    Button(action: { openCurrentAlbum() }) {
+                        Label("Перейти к альбому", systemImage: "square.stack")
+                    }
                 }
 
-                Button(action: { showSoundCloudSheet = true }) {
-                    Label("Импорт из SoundCloud (MP3 320)", systemImage: "arrow.down.circle")
+                Button(action: { showSpeedAndPitchSheet = true }) {
+                    Label(
+                        track.isVideo ? "Скорость воспроизведения" : "Тональность и скорость",
+                        systemImage: "slider.horizontal.2.square"
+                    )
+                }
+
+                Menu {
+                    Section("Фон плеера") {
+                        Button {
+                            withAnimation(.easeInOut(duration: 0.25)) {
+                                themeManager.isPlayerGradientEnabled.toggle()
+                            }
+                        } label: {
+                            Label(
+                                themeManager.isPlayerGradientEnabled ? "Отключить градиент" : "Включить градиент",
+                                systemImage: themeManager.isPlayerGradientEnabled ? "eye.slash" : "sparkles"
+                            )
+                        }
+
+                        if themeManager.isPlayerGradientEnabled {
+                            Button {
+                                withAnimation(.easeInOut(duration: 0.25)) {
+                                    themeManager.isPlayerGradientMotionEnabled.toggle()
+                                }
+                            } label: {
+                                Label(
+                                    themeManager.isPlayerGradientMotionEnabled ? "Остановить переливание" : "Включить переливание",
+                                    systemImage: "waveform.path"
+                                )
+                            }
+                        }
+
+                        Button {
+                            showGradientSheet = true
+                        } label: {
+                            Label("Настроить градиент…", systemImage: "slider.horizontal.3")
+                        }
+                    }
+
+                    if !track.isVideo {
+                        Menu {
+                            let currentFade = AudioEngineManager.shared.crossfadeDuration
+                            Button {
+                                AudioEngineManager.shared.crossfadeDuration = 0.0
+                            } label: {
+                                if currentFade <= 0.1 {
+                                    Label("Выкл", systemImage: "checkmark")
+                                } else {
+                                    Text("Выкл")
+                                }
+                            }
+
+                            Divider()
+
+                            ForEach([0.5, 0.6, 0.7, 0.8, 0.9, 1.5, 2.0, 4.0, 6.0, 8.0, 12.0], id: \.self) { sec in
+                                let labelTitle = sec < 2.0 && sec != floor(sec)
+                                    ? String(format: "%.1f сек", sec)
+                                    : "\(Int(sec)) сек"
+                                Button {
+                                    AudioEngineManager.shared.crossfadeDuration = sec
+                                } label: {
+                                    if abs(currentFade - sec) < 0.04 {
+                                        Label(labelTitle, systemImage: "checkmark")
+                                    } else {
+                                        Text(labelTitle)
+                                    }
+                                }
+                            }
+                        } label: {
+                            let currentFade = AudioEngineManager.shared.crossfadeDuration
+                            Label(
+                                currentFade > 0.45
+                                    ? String(format: "Плавный переход (%.1f с)", currentFade)
+                                    : "Плавный переход (Выкл)",
+                                systemImage: "waveform.path.ecg"
+                            )
+                        }
+                    }
+                } label: {
+                    Label("Фон и переход", systemImage: "paintpalette")
+                }
+
+                Button(action: { showEditTrackSheet = true }) {
+                    Label("Изменить информацию", systemImage: "pencil")
                 }
 
                 Divider()
 
                 Button(role: .destructive, action: { showDeleteConfirmation = true }) {
-                    Label("Удалить из медиатеки", systemImage: "trash")
+                    Label(track.isVideo ? "Удалить видео" : "Удалить из медиатеки", systemImage: "trash")
                 }
             }
         } label: {
@@ -473,10 +521,11 @@ struct FullScreenPlayerView: View {
             .frame(width: layout.s(44), height: layout.s(44))
             .contentShape(Rectangle())
         }
+        .frame(width: layout.s(44), height: layout.s(44))
         .position(x: layout.x(368), y: layout.y(478))
     }
 
-    /// 6. Кнопки управления (центры Y ≈ 582)
+    /// Кнопки управления (центры Y ≈ 582)
     @ViewBuilder
     private func controlsSection(layout: PlayerLayoutCalculator) -> some View {
         // Назад (x ≈ 108, 32 pt)
@@ -510,17 +559,15 @@ struct FullScreenPlayerView: View {
         .position(x: layout.x(306), y: layout.y(582))
     }
 
-    /// 7. Громкость, Y центра ≈ 644
+    /// Громкость, Y центра ≈ 644
     @ViewBuilder
     private func volumeSection(layout: PlayerLayoutCalculator) -> some View {
-        // Иконка динамика слева (центр x ≈ 39, 16 pt, белый 50%)
         Image(systemName: "speaker.fill")
             .font(.system(size: layout.s(16)))
             .foregroundStyle(Color.white.opacity(0.50))
             .frame(width: layout.s(24), height: layout.s(24))
             .position(x: layout.x(39), y: layout.y(644))
 
-        // Полоса громкости (от x=63 до x=348, ширина 285, центр 205.5)
         AppleMusicVolumeSlider(
             height: layout.s(7),
             expandedHeight: layout.s(11)
@@ -528,7 +575,6 @@ struct FullScreenPlayerView: View {
         .frame(width: layout.s(285), height: layout.s(28))
         .position(x: layout.x(205.5), y: layout.y(644))
 
-        // Иконка динамика справа (центр x ≈ 369, 16 pt, белый 50%)
         Image(systemName: "speaker.wave.3.fill")
             .font(.system(size: layout.s(16)))
             .foregroundStyle(Color.white.opacity(0.50))
@@ -536,10 +582,9 @@ struct FullScreenPlayerView: View {
             .position(x: layout.x(369), y: layout.y(644))
     }
 
-    /// 8. Нижний ряд иконок, Y центра ≈ 692, белый 50%
+    /// Нижний ряд иконок, Y центра ≈ 692, белый 50%
     @ViewBuilder
     private func bottomRowSection(layout: PlayerLayoutCalculator) -> some View {
-        // Слева (x ≈ 105): Избранное («Нравится») — сердце
         let isFavorite = playerVM.currentTrack.map { libraryStore.isTrackFavorite($0) } ?? false
         Button(action: {
             guard let track = playerVM.currentTrack else { return }
@@ -555,7 +600,6 @@ struct FullScreenPlayerView: View {
         }
         .position(x: layout.x(105), y: layout.y(692))
 
-        // По центру (x ≈ 207): AirPlay
         AirPlayButtonView(
             tintColor: UIColor.white.withAlphaComponent(0.50),
             activeTintColor: .white
@@ -563,7 +607,6 @@ struct FullScreenPlayerView: View {
         .frame(width: layout.s(44), height: layout.s(44))
         .position(x: layout.x(207), y: layout.y(692))
 
-        // Справа (x ≈ 309): очередь «Далее» (list.bullet)
         Button(action: {
             UIImpactFeedbackGenerator(style: .light).impactOccurred()
             showQueueSheet = true
@@ -622,7 +665,6 @@ struct MarqueeText: View {
 
     @State private var textWidth: CGFloat = 0
     @State private var offset: CGFloat = 0
-    @State private var isAnimating: Bool = false
     @State private var timer: Timer? = nil
 
     var body: some View {
@@ -653,6 +695,7 @@ struct MarqueeText: View {
                         .fixedSize()
                 }
                 .offset(x: offset)
+                .id(text)
             } else {
                 Text(text)
                     .font(font)
@@ -679,8 +722,11 @@ struct MarqueeText: View {
     private func restartMarquee() {
         timer?.invalidate()
         timer = nil
-        offset = 0
-        isAnimating = false
+        var transaction = Transaction()
+        transaction.disablesAnimations = true
+        withTransaction(transaction) {
+            offset = 0
+        }
 
         guard textWidth > maxWidth && maxWidth > 0 else { return }
 
@@ -688,7 +734,6 @@ struct MarqueeText: View {
         let duration = Double(distance) / 28.0
 
         timer = Timer.scheduledTimer(withTimeInterval: 2.0, repeats: false) { _ in
-            isAnimating = true
             withAnimation(.linear(duration: duration).repeatForever(autoreverses: false)) {
                 offset = -distance
             }
@@ -703,7 +748,7 @@ private struct MarqueeTextWidthKey: PreferenceKey {
     }
 }
 
-// MARK: - Прогресс-бар в стиле Apple Music (capsule, 7 pt -> 11 pt при касании, 60/120 FPS, 0 лагов)
+// MARK: - Прогресс-бар в стиле Apple Music (capsule, 7 pt -> 11 pt при касании)
 struct AppleMusicScrubber: View {
     let currentTime: TimeInterval
     let duration: TimeInterval
@@ -712,24 +757,22 @@ struct AppleMusicScrubber: View {
     let width: CGFloat
     let onSeek: (TimeInterval) -> Void
 
-    @State private var isDragging: Bool = false
+    @GestureState private var isTouchActive: Bool = false
     @State private var dragProgress: Double? = nil
     @State private var dragTime: TimeInterval? = nil
 
     var body: some View {
+        let isDragging = isTouchActive
         let activeProgress = dragProgress ?? (duration > 0 ? max(0.0, min(1.0, currentTime / duration)) : 0.0)
         let displayTime = dragTime ?? currentTime
         let currentBarHeight: CGFloat = isDragging ? expandedBarHeight : barHeight
 
         VStack(spacing: 6) {
-            // 1. Полоса
             ZStack(alignment: .leading) {
-                // Подложка 25%
                 Capsule()
                     .fill(Color.white.opacity(0.25))
                     .frame(width: width, height: currentBarHeight)
 
-                // Заполнение 70% (100% при перетаскивании)
                 let fillWidth = max(0.0, min(width, width * CGFloat(activeProgress)))
                 Capsule()
                     .fill(Color.white.opacity(isDragging ? 1.0 : 0.70))
@@ -739,14 +782,18 @@ struct AppleMusicScrubber: View {
             }
             .frame(width: width, height: expandedBarHeight)
             .animation(.spring(response: 0.20, dampingFraction: 0.75), value: isDragging)
-            .contentShape(Rectangle().inset(by: -10))
+            .contentShape(Rectangle().inset(by: -12))
             .highPriorityGesture(
                 DragGesture(minimumDistance: 0)
+                    .updating($isTouchActive) { _, state, _ in
+                        state = true
+                    }
                     .onChanged { gesture in
-                        if !isDragging {
-                            isDragging = true
+                        if !PlaybackProgress.shared.isScrubbing {
+                            PlaybackProgress.shared.isScrubbing = true
                             UIImpactFeedbackGenerator(style: .light).impactOccurred()
                         }
+                        PlayerSheetState.shared.isSliderInteracting = true
                         let clampedX = max(0.0, min(width, gesture.location.x))
                         let percent = Double(clampedX / width)
                         dragProgress = percent
@@ -757,14 +804,21 @@ struct AppleMusicScrubber: View {
                         let percent = Double(clampedX / width)
                         let finalTime = percent * max(1.0, duration)
 
-                        isDragging = false
                         dragProgress = nil
                         dragTime = nil
+                        PlayerSheetState.shared.isSliderInteracting = false
                         onSeek(finalTime)
                     }
             )
+            .onChange(of: isTouchActive) { active in
+                if !active {
+                    PlayerSheetState.shared.isSliderInteracting = false
+                    PlaybackProgress.shared.isScrubbing = false
+                    dragProgress = nil
+                    dragTime = nil
+                }
+            }
 
-            // 2. Метки времени
             HStack {
                 Text(PlaybackProgress.formatTime(displayTime))
                     .font(.system(size: 12, weight: .semibold))
@@ -785,34 +839,32 @@ struct AppleMusicScrubber: View {
     }
 }
 
-// MARK: - Ползунок громкости в стиле Apple Music (capsule, 7 pt -> 11 pt при касании, синхронизация с системой)
+// MARK: - Ползунок громкости в стиле Apple Music (только аппаратный уровень без двойного затухания)
 struct AppleMusicVolumeSlider: View {
     let height: CGFloat
     let expandedHeight: CGFloat
 
-    @ObservedObject var playerVM = PlayerViewModel.shared
-    @State private var isInteracting: Bool = false
+    @GestureState private var isTouchActive: Bool = false
+    @State private var displayVolume: Double = Double(AVAudioSession.sharedInstance().outputVolume)
     @State private var volumeSlider: UISlider?
     @State private var audioSessionObserver: NSKeyValueObservation?
 
     var body: some View {
         GeometryReader { geo in
-            let width = geo.size.width
-            let clamped = max(0.0, min(1.0, playerVM.volume))
+            let width = max(1.0, geo.size.width)
+            let isInteracting = isTouchActive
+            let clamped = max(0.0, min(1.0, displayVolume))
             let currentBarHeight = isInteracting ? expandedHeight : height
 
             ZStack(alignment: .leading) {
-                // Фоновый MPVolumeView для изменения реальной системной громкости
                 HiddenSystemVolumeView(volumeSlider: $volumeSlider)
                     .frame(width: 1, height: 1)
                     .opacity(0.0001)
 
-                // Трек белый 25%
                 Capsule()
                     .fill(Color.white.opacity(0.25))
                     .frame(height: currentBarHeight)
 
-                // Заполнение белый 70% (100% при касании)
                 let fillWidth = max(0.0, min(width, width * CGFloat(clamped)))
                 if fillWidth > 0 {
                     Capsule()
@@ -823,33 +875,40 @@ struct AppleMusicVolumeSlider: View {
             .frame(height: currentBarHeight)
             .clipShape(Capsule())
             .frame(maxHeight: .infinity)
-            .contentShape(Rectangle())
+            .contentShape(Rectangle().inset(by: -10))
             .highPriorityGesture(
                 DragGesture(minimumDistance: 0)
+                    .updating($isTouchActive) { _, state, _ in
+                        state = true
+                    }
                     .onChanged { gesture in
-                        if !isInteracting {
-                            isInteracting = true
-                        }
+                        PlayerSheetState.shared.isSliderInteracting = true
                         let percent = max(0.0, min(1.0, gesture.location.x / width))
-                        playerVM.volume = Double(percent)
-                        volumeSlider?.setValue(Float(percent), animated: false)
+                        displayVolume = Double(percent)
+                        if let slider = volumeSlider {
+                            slider.setValue(Float(percent), animated: false)
+                        } else {
+                            PlayerViewModel.shared.applySoftwareVolumeFallback(Float(percent))
+                        }
                     }
                     .onEnded { _ in
-                        isInteracting = false
+                        PlayerSheetState.shared.isSliderInteracting = false
                     }
             )
+            .onChange(of: isTouchActive) { active in
+                if !active {
+                    PlayerSheetState.shared.isSliderInteracting = false
+                }
+            }
             .animation(.spring(response: 0.25, dampingFraction: 0.8), value: isInteracting)
         }
         .onAppear {
-            let sysVol = AVAudioSession.sharedInstance().outputVolume
-            if sysVol > 0 {
-                playerVM.volume = Double(sysVol)
-            }
+            displayVolume = Double(AVAudioSession.sharedInstance().outputVolume)
             audioSessionObserver = AVAudioSession.sharedInstance().observe(\.outputVolume, options: [.new]) { _, change in
                 guard let newVol = change.newValue else { return }
                 DispatchQueue.main.async {
-                    if !isInteracting {
-                        playerVM.volume = Double(newVol)
+                    if !isTouchActive {
+                        displayVolume = Double(newVol)
                     }
                 }
             }
@@ -902,7 +961,7 @@ struct AppleMusicTransportButtonStyle: ButtonStyle {
     }
 }
 
-// MARK: - Кнопка с поддержкой перемотки при удержании (HoldableSeekButton)
+// MARK: - Кнопка с поддержкой перемотки при удержании (с безопасной отменой жеста)
 struct HoldableSeekButton: View {
     let iconName: String
     let fontSize: CGFloat
@@ -910,7 +969,7 @@ struct HoldableSeekButton: View {
     let isForward: Bool
     let onTap: () -> Void
 
-    @ObservedObject var playerVM = PlayerViewModel.shared
+    @GestureState private var isPressing: Bool = false
     @State private var isHolding: Bool = false
     @State private var holdTimer: Timer? = nil
 
@@ -928,8 +987,11 @@ struct HoldableSeekButton: View {
         .buttonStyle(AppleMusicTransportButtonStyle(size: circleSize))
         .simultaneousGesture(
             DragGesture(minimumDistance: 0)
+                .updating($isPressing) { _, state, _ in
+                    state = true
+                }
                 .onChanged { _ in
-                    if holdTimer == nil {
+                    if holdTimer == nil && !isHolding {
                         holdTimer = Timer.scheduledTimer(withTimeInterval: 0.40, repeats: false) { _ in
                             DispatchQueue.main.async {
                                 self.isHolding = true
@@ -942,6 +1004,16 @@ struct HoldableSeekButton: View {
                     stopSeeking()
                 }
         )
+        .onChange(of: isPressing) { pressing in
+            if !pressing {
+                stopSeeking()
+            }
+        }
+        .onDisappear {
+            holdTimer?.invalidate()
+            holdTimer = nil
+            isHolding = false
+        }
     }
 
     private func startContinuousSeeking() {
@@ -950,7 +1022,7 @@ struct HoldableSeekButton: View {
             DispatchQueue.main.async {
                 let step: TimeInterval = self.isForward ? 1.5 : -1.5
                 let newTime = max(0, min(PlaybackProgress.shared.duration, PlaybackProgress.shared.currentTime + step))
-                self.playerVM.seek(to: newTime)
+                PlayerViewModel.shared.seek(to: newTime)
             }
         }
     }
@@ -961,5 +1033,53 @@ struct HoldableSeekButton: View {
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.10) {
             self.isHolding = false
         }
+    }
+}
+
+// MARK: - Компактная шторка настройки градиента фона в плеере
+struct PlayerGradientSettingsSheet: View {
+    @ObservedObject private var themeManager = ThemeManager.shared
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        NavigationStack {
+            List {
+                Section {
+                    Toggle("Градиент от обложки", isOn: $themeManager.isPlayerGradientEnabled)
+
+                    if themeManager.isPlayerGradientEnabled {
+                        VStack(alignment: .leading, spacing: 8) {
+                            HStack {
+                                Text("Насыщенность градиента")
+                                Spacer()
+                                Text("\(Int(round(themeManager.playerGradientIntensity * 100)))%")
+                                    .foregroundStyle(.secondary)
+                                    .monospacedDigit()
+                            }
+
+                            Slider(
+                                value: $themeManager.playerGradientIntensity,
+                                in: 0.20...1.40,
+                                step: 0.05
+                            )
+                            .tint(themeManager.accentColor)
+                        }
+                        .padding(.vertical, 4)
+
+                        Toggle("Плавное переливание фона", isOn: $themeManager.isPlayerGradientMotionEnabled)
+                    }
+                } footer: {
+                    Text("Настройки применяются мгновенно и сохраняются автоматически.")
+                }
+            }
+            .navigationTitle("Фон плеера")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Готово") { dismiss() }
+                }
+            }
+        }
+        .presentationDetents([.height(270), .medium])
     }
 }

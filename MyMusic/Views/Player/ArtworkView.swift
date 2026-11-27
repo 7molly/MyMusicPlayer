@@ -1,8 +1,36 @@
 import SwiftUI
 import UIKit
 import ImageIO
-import CryptoKit
 import os
+
+/// Сверхбыстрый O(1) отпечаток данных обложки для ключей кэша без хэширования мегабайт на главном потоке
+func fastArtworkFingerprint(_ data: Data) -> String {
+    let count = data.count
+    var h1: UInt64 = 14695981039346656037
+    var h2: UInt64 = 0xcbf29ce484222325
+    data.withUnsafeBytes { raw in
+        guard let ptr = raw.baseAddress?.assumingMemoryBound(to: UInt8.self), count > 0 else { return }
+        let samplePositions = [
+            0,
+            min(count - 1, 16),
+            min(count - 1, 64),
+            count / 4,
+            count / 2,
+            (count * 3) / 4,
+            max(0, count - 64),
+            max(0, count - 16)
+        ]
+        for base in samplePositions {
+            let end = min(count, base + 8)
+            for i in base..<end {
+                let b = UInt64(ptr[i])
+                h1 = (h1 ^ b) &* 1099511628211
+                h2 = (h2 &* 1315423911) ^ (b &+ UInt64(i))
+            }
+        }
+    }
+    return "\(count)_\(h1)_\(h2)"
+}
 
 // MARK: - Процессор обложек 2000×2000 px
 /// Обработчик масштабирования и оптимизации обложек альбомов и треков до эталонного разрешения 2000×2000 px
@@ -64,7 +92,7 @@ final class ArtworkThumbnailCache {
 
     private var diskCacheDirectory: URL {
         let caches = fileManager.urls(for: .cachesDirectory, in: .userDomainMask)[0]
-        let dir = caches.appendingPathComponent("ArtworkThumbnails_v2", isDirectory: true)
+        let dir = caches.appendingPathComponent("ArtworkThumbnails_v3", isDirectory: true)
         if !fileManager.fileExists(atPath: dir.path) {
             try? fileManager.createDirectory(at: dir, withIntermediateDirectories: true)
         }
@@ -75,10 +103,16 @@ final class ArtworkThumbnailCache {
         memoryCache.countLimit = 150
         memoryCache.totalCostLimit = 48 * 1024 * 1024 // 48 МБ максимум в RAM
 
-        // Очищаем старый повреждённый кэш обложек
+        // Фоновая очистка старых версий дискового кэша без блокировки старта приложения
         let caches = fileManager.urls(for: .cachesDirectory, in: .userDomainMask)[0]
-        let oldDir = caches.appendingPathComponent("ArtworkThumbnails", isDirectory: true)
-        try? fileManager.removeItem(at: oldDir)
+        cacheQueue.async { [fileManager] in
+            for legacyName in ["ArtworkThumbnails", "ArtworkThumbnails_v2"] {
+                let legacyDir = caches.appendingPathComponent(legacyName, isDirectory: true)
+                if fileManager.fileExists(atPath: legacyDir.path) {
+                    try? fileManager.removeItem(at: legacyDir)
+                }
+            }
+        }
 
         NotificationCenter.default.addObserver(
             self,
@@ -98,13 +132,16 @@ final class ArtworkThumbnailCache {
     }
 
     func cacheKey(for data: Data, pixelSize: Int) -> String {
-        let digest = SHA256.hash(data: data)
-        let hashString = digest.compactMap { String(format: "%02x", $0) }.joined()
-        return "\(hashString)_\(pixelSize)"
+        return "\(fastArtworkFingerprint(data))_\(pixelSize)"
     }
 
     func cachedImage(forKey key: String) -> UIImage? {
         return memoryCache.object(forKey: key as NSString)
+    }
+
+    func cachedImage(for data: Data?, pixelSize: Int) -> UIImage? {
+        guard let data, !data.isEmpty else { return nil }
+        return memoryCache.object(forKey: cacheKey(for: data, pixelSize: pixelSize) as NSString)
     }
 
     func loadThumbnail(data: Data, pixelSize: Int, completion: @escaping (UIImage?) -> Void) {
@@ -121,16 +158,17 @@ final class ArtworkThumbnailCache {
             guard let self = self else { return }
 
             let diskURL = self.diskCacheDirectory.appendingPathComponent("\(key).jpg")
-            if let diskData = try? Data(contentsOf: diskURL), let diskImg = UIImage(data: diskData) {
-                let cost = Int(diskImg.size.width * diskImg.size.height * 4)
-                self.memoryCache.setObject(diskImg, forKey: key as NSString, cost: cost)
+            if let diskData = try? Data(contentsOf: diskURL), let rawImg = UIImage(data: diskData) {
+                let decodedImg = rawImg.preparingForDisplay() ?? rawImg
+                let cost = Int(decodedImg.size.width * decodedImg.size.height * 4)
+                self.memoryCache.setObject(decodedImg, forKey: key as NSString, cost: cost)
                 DispatchQueue.main.async {
-                    completion(diskImg)
+                    completion(decodedImg)
                 }
                 return
             }
 
-            // Downsampling без декодирования полного 2000×2000 изображения в RAM
+            // Downsampling и немедленное декодирование в фоне без блокировки главного потока
             guard let source = CGImageSourceCreateWithData(data as CFData, nil) else {
                 DispatchQueue.main.async { completion(nil) }
                 return
@@ -148,12 +186,13 @@ final class ArtworkThumbnailCache {
                 return
             }
 
-            let thumbnail = UIImage(cgImage: cgThumb)
+            let rawThumbnail = UIImage(cgImage: cgThumb)
+            let thumbnail = rawThumbnail.preparingForDisplay() ?? rawThumbnail
             let cost = Int(thumbnail.size.width * thumbnail.size.height * 4)
             self.memoryCache.setObject(thumbnail, forKey: key as NSString, cost: cost)
 
             // Сохраняем на диск в кэш
-            if let jpegData = thumbnail.jpegData(compressionQuality: 0.85) {
+            if let jpegData = rawThumbnail.jpegData(compressionQuality: 0.85) {
                 try? jpegData.write(to: diskURL, options: .atomic)
             }
 
@@ -182,24 +221,10 @@ struct ArtworkView: View {
         return ArtworkThumbnailCache.shared.cacheKey(for: data, pixelSize: targetPixelSize)
     }
 
-    /// Актуальное изображение строго для текущих данных обложки (исключает залипание старых обложек)
-    private var displayImage: UIImage? {
-        guard let key = currentKey else { return nil }
-        // 1. Проверяем синхронный RAM-кэш
-        if let memCached = ArtworkThumbnailCache.shared.cachedImage(forKey: key) {
-            return memCached
-        }
-        // 2. Если асинхронно загруженное изображение соответствует именно этому ключу
-        if loadedKey == key {
-            return loadedImage
-        }
-        // Ни в коем случае не возвращаем чужую/старую обложку
-        return nil
-    }
-
     var body: some View {
+        let key = currentKey
         ZStack {
-            if let image = displayImage {
+            if let image = displayImage(forKey: key) {
                 Image(uiImage: image)
                     .resizable()
                     .interpolation(.medium)
@@ -208,21 +233,31 @@ struct ArtworkView: View {
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                     .clipped()
                     .clipShape(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
-                    .transition(.opacity)
             } else {
                 placeholderView
             }
         }
         .onAppear {
-            requestLoad()
+            requestLoad(key: key)
         }
-        .onChange(of: data) { _ in
-            requestLoad()
+        .onChange(of: key) { newKey in
+            requestLoad(key: newKey)
         }
     }
 
-    private func requestLoad() {
-        guard let inputData = data, !inputData.isEmpty, let key = currentKey else {
+    private func displayImage(forKey key: String?) -> UIImage? {
+        guard let key = key else { return nil }
+        if let memCached = ArtworkThumbnailCache.shared.cachedImage(forKey: key) {
+            return memCached
+        }
+        if loadedKey == key {
+            return loadedImage
+        }
+        return nil
+    }
+
+    private func requestLoad(key: String?) {
+        guard let inputData = data, !inputData.isEmpty, let key = key else {
             self.loadedImage = nil
             self.loadedKey = nil
             return
@@ -230,8 +265,10 @@ struct ArtworkView: View {
 
         // Если уже есть в памяти для этого ключа
         if let memCached = ArtworkThumbnailCache.shared.cachedImage(forKey: key) {
-            self.loadedImage = memCached
-            self.loadedKey = key
+            if self.loadedKey != key || self.loadedImage !== memCached {
+                self.loadedImage = memCached
+                self.loadedKey = key
+            }
             return
         }
 
@@ -243,10 +280,8 @@ struct ArtworkView: View {
 
         ArtworkThumbnailCache.shared.loadThumbnail(data: inputData, pixelSize: targetPixelSize) { [expectedKey = key] img in
             guard let img = img, self.currentKey == expectedKey else { return }
-            withAnimation(.easeIn(duration: 0.15)) {
-                self.loadedImage = img
-                self.loadedKey = expectedKey
-            }
+            self.loadedImage = img
+            self.loadedKey = expectedKey
         }
     }
 

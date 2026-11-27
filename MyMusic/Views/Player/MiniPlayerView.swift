@@ -1,33 +1,63 @@
 import SwiftUI
+import UIKit
 
-/// Компактный мини-плеер, закреплённый над нижним TabBar в стиле Apple Music
-struct MiniPlayerView: View {
+/// Нативная стеклянная подложка (UIVisualEffectView), идентичная фону стартового кадра карточки плеера в Apple Music
+struct NativeMaterialSurface: UIViewRepresentable {
+    var style: UIBlurEffect.Style = .systemChromeMaterial
+
+    func makeUIView(context: Context) -> UIVisualEffectView {
+        let view = UIVisualEffectView(effect: UIBlurEffect(style: style))
+        view.isUserInteractionEnabled = false
+        return view
+    }
+
+    func updateUIView(_ uiView: UIVisualEffectView, context: Context) {}
+}
+
+/// Внутреннее содержимое мини-плеера (переиспользуется в статичном мини-плеере и в заголовке карточки при переходе)
+struct MiniPlayerHeaderContent: View {
     let track: Track
-    @ObservedObject var playerVM = PlayerViewModel.shared
-    @ObservedObject var sheetState = PlayerSheetState.shared
-    @ObservedObject private var themeManager = ThemeManager.shared
-    @EnvironmentObject private var libraryStore: LibraryStore
-
-    var onTap: () -> Void
+    let artworkImage: UIImage?
+    let artworkData: Data?
+    let isPlaying: Bool
+    let showArtwork: Bool
+    let isInteractive: Bool
+    var onTogglePlayPause: () -> Void
+    var onPlayNext: () -> Void
 
     var body: some View {
-        let t = sheetState.expansion
-        // Мини-плеер плавно исчезает за первые 35% движения
-        let miniBgOpacity = min(max((0.35 - t) / 0.35, 0.0), 1.0)
-        let textOpacity = min(max((0.30 - t) / 0.30, 0.0), 1.0)
-
         HStack(spacing: 12) {
-            // Миниатюра в мини-плеере видна ТОЛЬКО при t == 0, в первом же кадре анимации скрывается
-            ArtworkView(
-                data: track.resolvedArtworkData(in: libraryStore),
-                cornerRadius: 6,
-                targetPixelSize: 120
-            )
-            .id(track.id)
-            .frame(width: 44, height: 44)
-            .opacity(t == 0.0 ? 1.0 : 0.0)
+            if showArtwork {
+                ZStack {
+                    if let uiImage = artworkImage {
+                        Image(uiImage: uiImage)
+                            .resizable()
+                            .interpolation(.medium)
+                            .antialiased(true)
+                            .aspectRatio(1, contentMode: .fill)
+                            .frame(width: 44, height: 44)
+                            .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+                    } else {
+                        ArtworkView(
+                            data: artworkData,
+                            cornerRadius: 6,
+                            targetPixelSize: 120
+                        )
+                        .frame(width: 44, height: 44)
+                    }
 
-            // Название и исполнитель: гаснут за первые 30% анимации
+                    if track.isVideo {
+                        MiniVideoPreviewView()
+                            .frame(width: 44, height: 44)
+                            .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+                    }
+                }
+            } else {
+                // Прозрачный слот под общую «летящую» обложку карточки (ровно 44×44 pt на позиции x=14, y=8)
+                Color.clear
+                    .frame(width: 44, height: 44)
+            }
+
             VStack(alignment: .leading, spacing: 2) {
                 Text(track.title)
                     .font(.subheadline)
@@ -40,64 +70,67 @@ struct MiniPlayerView: View {
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
             }
-            .opacity(textOpacity)
 
-                Spacer(minLength: 8)
+            Spacer(minLength: 8)
 
-                // Кнопка Play/Pause
-                Button(action: {
-                    playerVM.togglePlayPause()
-                }) {
-                    Image(systemName: playerVM.isPlaying ? "pause.fill" : "play.fill")
-                        .font(.system(size: 22))
-                        .foregroundStyle(.primary)
-                        .frame(width: 44, height: 44)
-                }
-                .buttonStyle(.borderless)
-                .opacity(textOpacity)
-
-                // Кнопка Next
-                Button(action: {
-                    playerVM.playNext()
-                }) {
-                    Image(systemName: "forward.fill")
-                        .font(.system(size: 20))
-                        .foregroundStyle(.primary)
-                        .frame(width: 44, height: 44)
-                }
-                .buttonStyle(.borderless)
-                .opacity(textOpacity)
+            Button(action: onTogglePlayPause) {
+                Image(systemName: isPlaying ? "pause.fill" : "play.fill")
+                    .font(.system(size: 21, weight: .semibold))
+                    .foregroundStyle(.primary)
+                    .frame(width: 40, height: 44)
+                    .contentShape(Rectangle())
             }
-            .padding(.horizontal, 14)
-            .padding(.vertical, 8)
-            .background(
-                RoundedRectangle(cornerRadius: 14, style: .continuous)
-                    .fill(.regularMaterial)
-                    .shadow(color: .black.opacity(0.14), radius: 12, x: 0, y: 4)
-                    .opacity(miniBgOpacity)
+            .buttonStyle(.plain)
+            .disabled(!isInteractive)
+
+            Button(action: onPlayNext) {
+                Image(systemName: "forward.fill")
+                    .font(.system(size: 19, weight: .semibold))
+                    .foregroundStyle(.primary)
+                    .frame(width: 40, height: 44)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .disabled(!isInteractive)
+        }
+        .padding(.horizontal, 14)
+        .frame(height: 60)
+    }
+}
+
+/// Компактный мини-плеер в стиле Apple Music, закреплённый над плавающим TabBar
+struct MiniPlayerView: View {
+    @ObservedObject var playerVM = PlayerViewModel.shared
+    @EnvironmentObject private var libraryStore: LibraryStore
+
+    var onTap: () -> Void
+
+    var body: some View {
+        if let track = playerVM.currentTrack {
+            MiniPlayerHeaderContent(
+                track: track,
+                artworkImage: playerVM.currentMiniArtworkImage,
+                artworkData: playerVM.currentArtworkData ?? track.resolvedArtworkData(in: libraryStore),
+                isPlaying: playerVM.isPlaying,
+                showArtwork: true,
+                isInteractive: true,
+                onTogglePlayPause: { playerVM.togglePlayPause() },
+                onPlayNext: { playerVM.playNext() }
             )
-            .contentShape(Rectangle())
-            .allowsHitTesting(t < 0.1 && !sheetState.isAnimating)
+            .background(
+                NativeMaterialSurface(style: .systemChromeMaterial)
+                    .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 14, style: .continuous)
+                            .strokeBorder(Color.primary.opacity(0.08), lineWidth: 0.5)
+                    )
+            )
+            .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+            .shadow(color: .black.opacity(0.18), radius: 12, x: 0, y: 4)
+            .contentShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
             .onTapGesture {
                 onTap()
             }
-            .gesture(
-                DragGesture(minimumDistance: 10)
-                    .onChanged { value in
-                        guard !sheetState.isAnimating else { return }
-                        if value.translation.height < 0 && abs(value.translation.height) > abs(value.translation.width) {
-                            let screenH = PlayerLayoutCalculator.standard.screenH
-                            let dragProgress = min(max(-value.translation.height / (screenH * 0.5), 0.0), 1.0)
-                            sheetState.setDirect(dragProgress)
-                        }
-                    }
-                    .onEnded { value in
-                        guard !sheetState.isAnimating else { return }
-                        let dy = -value.translation.height
-                        let predictedDy = -value.predictedEndTranslation.height
-                        sheetState.endDragUp(dy: dy, predictedDy: predictedDy)
-                    }
-            )
-            .padding(.horizontal, 10)
+        }
     }
 }

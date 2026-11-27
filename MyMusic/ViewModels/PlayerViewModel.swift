@@ -38,7 +38,18 @@ final class PlayerViewModel: ObservableObject {
     private var cancellables = Set<AnyCancellable>()
 
     // MARK: - Состояние воспроизведения
-    @Published var currentTrack: Track?
+    @Published var currentTrack: Track? {
+        didSet {
+            if currentTrack == nil {
+                currentArtworkData = nil
+                currentArtworkImage = nil
+                currentMiniArtworkImage = nil
+            }
+        }
+    }
+    @Published var currentArtworkData: Data? = nil
+    @Published var currentArtworkImage: UIImage? = nil
+    @Published var currentMiniArtworkImage: UIImage? = nil
     @Published var queue: [Track] = []
     @Published var currentIndex: Int = 0
 
@@ -48,11 +59,8 @@ final class PlayerViewModel: ObservableObject {
     @Published var isShuffleEnabled: Bool = false
     @Published var repeatMode: RepeatMode = .off
 
-    @Published var volume: Double = 1.0 {
-        didSet {
-            audioEngine.volume = Float(volume)
-        }
-    }
+    /// Системная громкость отображается на слайдере (основной выход audioEngine всегда на 1.0, чтобы не удваивать затухание)
+    @Published var volume: Double = 1.0
 
     /// Прокси для обратной совместимости
     var currentTime: TimeInterval {
@@ -84,7 +92,35 @@ final class PlayerViewModel: ObservableObject {
 
     private init() {
         bindAudioEngine()
+        bindVideoCoordinator()
         configureRemoteCommands()
+    }
+
+    // MARK: - Связывание с VideoPlaybackCoordinator
+    private func bindVideoCoordinator() {
+        VideoPlaybackCoordinator.shared.onPlaybackEnded = { [weak self] in
+            guard let self = self, self.currentTrack?.isVideo == true else { return }
+            self.handleTrackEnded()
+        }
+
+        VideoPlaybackCoordinator.shared.onPlayingStateChanged = { [weak self] playing in
+            guard let self = self, self.currentTrack?.isVideo == true else { return }
+            if self.isPlaying != playing {
+                self.isPlaying = playing
+            }
+            self.syncNowPlaying()
+            if playing {
+                self.startPeriodicSaveTimer()
+            } else {
+                self.stopPeriodicSaveTimer()
+                self.savePlaybackState()
+            }
+        }
+
+        VideoPlaybackCoordinator.shared.onDurationUpdated = { [weak self] _ in
+            guard let self = self, self.currentTrack?.isVideo == true else { return }
+            self.syncNowPlaying()
+        }
     }
 
     // MARK: - Связывание с AudioEngineManager
@@ -92,7 +128,7 @@ final class PlayerViewModel: ObservableObject {
         audioEngine.$isPlaying
             .receive(on: DispatchQueue.main)
             .sink { [weak self] playing in
-                guard let self = self else { return }
+                guard let self = self, self.currentTrack?.isVideo != true else { return }
                 self.isPlaying = playing
                 self.syncNowPlaying()
                 if playing {
@@ -106,19 +142,74 @@ final class PlayerViewModel: ObservableObject {
 
         audioEngine.$duration
             .receive(on: DispatchQueue.main)
-            .sink { [weak self] dur in
-                self?.syncNowPlaying()
+            .sink { [weak self] _ in
+                guard let self = self, self.currentTrack?.isVideo != true else { return }
+                self.syncNowPlaying()
+            }
+            .store(in: &cancellables)
+
+        audioEngine.$playbackRate
+            .receive(on: DispatchQueue.main)
+            .sink { rate in
+                VideoPlaybackCoordinator.shared.setRate(rate)
             }
             .store(in: &cancellables)
 
         // Обработка автоматического завершения трека
         audioEngine.onPlaybackEnded = { [weak self] in
-            self?.handleTrackEnded()
+            guard let self = self, self.currentTrack?.isVideo != true else { return }
+            self.handleTrackEnded()
         }
 
         // Предварительная подготовка следующего трека за 4 секунды до конца текущего
         audioEngine.onNearEnd = { [weak self] in
-            self?.preloadNextTrackIfNeeded()
+            guard let self = self, self.currentTrack?.isVideo != true else { return }
+            self.preloadNextTrackIfNeeded()
+        }
+
+        // Автоматический плавный переход к следующему треку (Crossfade)
+        audioEngine.onCrossfadeNeeded = { [weak self] fadeDuration in
+            guard let self = self, self.currentTrack?.isVideo != true else { return }
+            self.handleCrossfadeTransition(fadeDuration: fadeDuration)
+        }
+    }
+
+    private func handleCrossfadeTransition(fadeDuration: TimeInterval) {
+        guard !queue.isEmpty else { return }
+
+        let targetIndex: Int
+        if repeatMode == .one {
+            targetIndex = currentIndex
+        } else if currentIndex + 1 < queue.count {
+            targetIndex = currentIndex + 1
+        } else if repeatMode == .all {
+            targetIndex = 0
+        } else {
+            // Очередь завершается (.off) — даём текущему треку естественно доиграть
+            return
+        }
+
+        let nextTrack = queue[targetIndex]
+        guard let fileURL = nextTrack.resolvedFileURL() else {
+            return
+        }
+
+        self.currentIndex = targetIndex
+        self.currentTrack = nextTrack
+        PlaybackProgress.shared.isScrubbing = false
+        PlaybackProgress.shared.scrubTime = 0.0
+        PlaybackProgress.shared.currentTime = 0.0
+        PlaybackProgress.shared.duration = nextTrack.duration
+        publishCurrentArtwork(for: nextTrack)
+
+        do {
+            try audioEngine.crossfadeTo(url: fileURL, fadeDuration: fadeDuration)
+            self.isPlaying = true
+            syncNowPlaying()
+            savePlaybackState()
+            logger.info("[PlayerVM.crossfade] Плавный переход на '\(nextTrack.title)' (\(fadeDuration)s)")
+        } catch {
+            logger.error("[PlayerVM.crossfade] Ошибка кроссфейда: \(error.localizedDescription)")
         }
     }
 
@@ -158,6 +249,7 @@ final class PlayerViewModel: ObservableObject {
     func updateTrackMetadata(_ updatedTrack: Track) {
         if currentTrack?.id == updatedTrack.id {
             currentTrack = updatedTrack
+            publishCurrentArtwork(for: updatedTrack)
             syncNowPlaying()
         }
 
@@ -208,21 +300,48 @@ final class PlayerViewModel: ObservableObject {
         PlaybackProgress.shared.currentTime = startPosition
         PlaybackProgress.shared.duration = track.duration
 
-        // 4. Предпрогрев миниатюр и фоновых цветов обложки
-        prewarmArtworkAndColors(for: track)
+        // 4. Публикация и предпрогрев миниатюр и фоновой обложки
+        publishCurrentArtwork(for: track)
 
-        // 5. Остановка предыдущего воспроизведения и подготовка аудиодвижка
-        if audioEngine.isPlaying {
-            audioEngine.stop()
+        // 5. Плавный переход (если Crossfade включён и трек уже играет) или запуск видео / аудио
+        if track.isVideo {
+            if audioEngine.isPlaying || audioEngine.currentAudioFile != nil {
+                audioEngine.stop()
+            }
+            AnimatedCoverPlaybackCoordinator.shared.stopAndRelease()
+            VideoPlaybackCoordinator.shared.prepare(
+                url: fileURL,
+                startPosition: startPosition,
+                autoPlay: autoPlay,
+                rate: audioEngine.playbackRate,
+                volume: Float(volume)
+            )
+            self.isPlaying = autoPlay
+            syncNowPlaying()
+            savePlaybackState()
+            logger.info("[PlayerVM.play(track:)] Успешный запуск видео '\(track.title)' (idx: \(self.currentIndex)), isPlaying=\(self.isPlaying)")
+            return
         }
 
+        VideoPlaybackCoordinator.shared.stopAndRelease()
+        let shouldQuickCrossfade = autoPlay && startPosition == 0.0 && audioEngine.isPlaying && audioEngine.isCrossfadeEnabled
+
         do {
-            try audioEngine.prepare(url: fileURL, startPosition: startPosition)
-            if autoPlay {
+            if shouldQuickCrossfade {
+                let manualFade = min(audioEngine.crossfadeDuration, 0.9)
+                try audioEngine.crossfadeTo(url: fileURL, fadeDuration: manualFade)
                 self.isPlaying = true
-                audioEngine.play()
             } else {
-                self.isPlaying = false
+                if audioEngine.isPlaying {
+                    audioEngine.stop()
+                }
+                try audioEngine.prepare(url: fileURL, startPosition: startPosition)
+                if autoPlay {
+                    self.isPlaying = true
+                    audioEngine.play()
+                } else {
+                    self.isPlaying = false
+                }
             }
             syncNowPlaying()
             savePlaybackState()
@@ -313,6 +432,22 @@ final class PlayerViewModel: ObservableObject {
             return
         }
 
+        if track.isVideo {
+            if VideoPlaybackCoordinator.shared.player == nil, let fileURL = track.resolvedFileURL() {
+                VideoPlaybackCoordinator.shared.prepare(
+                    url: fileURL,
+                    startPosition: PlaybackProgress.shared.currentTime,
+                    autoPlay: false,
+                    rate: audioEngine.playbackRate,
+                    volume: Float(volume)
+                )
+            }
+            self.isPlaying = true
+            VideoPlaybackCoordinator.shared.play()
+            syncNowPlaying()
+            return
+        }
+
         if audioEngine.currentAudioFile == nil, let fileURL = track.resolvedFileURL() {
             logger.info("[PlayerVM.play] currentAudioFile == nil, подготовка перед запуском")
             try? audioEngine.prepare(url: fileURL, startPosition: PlaybackProgress.shared.currentTime)
@@ -327,13 +462,18 @@ final class PlayerViewModel: ObservableObject {
         hapticFeedback()
         logger.info("[PlayerVM.pause] Нажатие кнопки Pause")
         self.isPlaying = false
-        audioEngine.pause()
+        if currentTrack?.isVideo == true {
+            VideoPlaybackCoordinator.shared.pause()
+        } else {
+            audioEngine.pause()
+        }
         syncNowPlaying()
         savePlaybackState()
     }
 
     func stop() {
         audioEngine.stop()
+        VideoPlaybackCoordinator.shared.stopAndRelease()
         isPlaying = false
         PlaybackProgress.shared.currentTime = 0.0
         PlaybackProgress.shared.isScrubbing = false
@@ -343,7 +483,6 @@ final class PlayerViewModel: ObservableObject {
     }
 
     func togglePlayPause() {
-        hapticFeedback()
         if isPlaying {
             pause()
         } else {
@@ -375,7 +514,12 @@ final class PlayerViewModel: ObservableObject {
         } else {
             // Очередь закончилась (.off)
             logger.info("[PlayerVM.playNext] Очередь воспроизведения завершена")
-            audioEngine.stop()
+            if currentTrack?.isVideo == true {
+                VideoPlaybackCoordinator.shared.pause()
+                VideoPlaybackCoordinator.shared.seek(to: 0.0)
+            } else {
+                audioEngine.stop()
+            }
             self.isPlaying = false
             PlaybackProgress.shared.currentTime = 0.0
             PlaybackProgress.shared.isScrubbing = false
@@ -415,10 +559,18 @@ final class PlayerViewModel: ObservableObject {
             PlaybackProgress.shared.isScrubbing = false
             PlaybackProgress.shared.scrubTime = 0.0
             PlaybackProgress.shared.currentTime = 0.0
-            audioEngine.seekToEndAndFinish()
+            if currentTrack?.isVideo == true {
+                handleTrackEnded()
+            } else {
+                audioEngine.seekToEndAndFinish()
+            }
             return
         }
-        audioEngine.seek(to: time)
+        if currentTrack?.isVideo == true {
+            VideoPlaybackCoordinator.shared.seek(to: time)
+        } else {
+            audioEngine.seek(to: time)
+        }
         PlaybackProgress.shared.currentTime = time
         syncNowPlaying()
         savePlaybackState()
@@ -519,14 +671,63 @@ final class PlayerViewModel: ObservableObject {
         savePlaybackState()
     }
 
-    // MARK: - Прогрев обложки и цветов фона
+    // MARK: - Программная регулировка громкости (только фолбэк для Симулятора без аппаратного слайдера)
+    func applySoftwareVolumeFallback(_ value: Float) {
+        audioEngine.volume = value
+        VideoPlaybackCoordinator.shared.setVolume(value)
+    }
+
+    // MARK: - Публикация и прогрев обложки текущего трека
+    func publishCurrentArtwork(for track: Track) {
+        let store = LibraryStore.shared
+        let data = track.resolvedArtworkData(in: store)
+        self.currentArtworkData = data
+
+        guard let data = data, !data.isEmpty else {
+            self.currentArtworkImage = nil
+            self.currentMiniArtworkImage = nil
+            return
+        }
+
+        let expectedTrackID = track.id
+        let expectedKey = fastArtworkFingerprint(data)
+
+        if let cachedLarge = ArtworkThumbnailCache.shared.cachedImage(for: data, pixelSize: 800) {
+            self.currentArtworkImage = cachedLarge
+        } else {
+            self.currentArtworkImage = nil
+            ArtworkThumbnailCache.shared.loadThumbnail(data: data, pixelSize: 800) { [weak self] img in
+                guard let self = self,
+                      self.currentTrack?.id == expectedTrackID,
+                      let currentData = self.currentArtworkData,
+                      fastArtworkFingerprint(currentData) == expectedKey else { return }
+                self.currentArtworkImage = img
+            }
+        }
+
+        if let cachedMini = ArtworkThumbnailCache.shared.cachedImage(for: data, pixelSize: 120) {
+            self.currentMiniArtworkImage = cachedMini
+        } else {
+            self.currentMiniArtworkImage = nil
+            ArtworkThumbnailCache.shared.loadThumbnail(data: data, pixelSize: 120) { [weak self] img in
+                guard let self = self,
+                      self.currentTrack?.id == expectedTrackID,
+                      let currentData = self.currentArtworkData,
+                      fastArtworkFingerprint(currentData) == expectedKey else { return }
+                self.currentMiniArtworkImage = img
+            }
+        }
+
+        ArtworkBackdropCache.shared.load(data) { _ in }
+    }
+
     func prewarmArtworkAndColors(for track: Track) {
         let store = LibraryStore.shared
         let data = track.resolvedArtworkData(in: store)
         if let data = data, !data.isEmpty {
             ArtworkThumbnailCache.shared.loadThumbnail(data: data, pixelSize: 120) { _ in }
             ArtworkThumbnailCache.shared.loadThumbnail(data: data, pixelSize: 800) { _ in }
-            ArtworkColorCache.shared.getOrComputeColors(for: track.id, artworkData: data) { _, _ in }
+            ArtworkBackdropCache.shared.load(data) { _ in }
         }
     }
 
@@ -568,14 +769,15 @@ final class PlayerViewModel: ObservableObject {
     func restorePlaybackState(in store: LibraryStore) {
         guard currentTrack == nil else { return }
         let defaults = UserDefaults.standard
+        let allItems = store.tracks + store.videos
         guard let trackPath = defaults.string(forKey: "Player_SavedTrackPath"),
-              let track = store.tracks.first(where: { $0.relativeFilePath == trackPath }) else {
+              let track = allItems.first(where: { $0.relativeFilePath == trackPath }) else {
             return
         }
 
         let savedQueuePaths = defaults.stringArray(forKey: "Player_SavedQueuePaths") ?? []
         let restoredQueue = savedQueuePaths.compactMap { path in
-            store.tracks.first(where: { $0.relativeFilePath == path })
+            allItems.first(where: { $0.relativeFilePath == path })
         }
 
         self.queue = restoredQueue.isEmpty ? [track] : restoredQueue
@@ -585,7 +787,7 @@ final class PlayerViewModel: ObservableObject {
             self.currentIndex = 0
         }
         self.currentTrack = track
-        prewarmArtworkAndColors(for: track)
+        publishCurrentArtwork(for: track)
         self.isShuffleEnabled = defaults.bool(forKey: "Player_SavedShuffle")
         let repInt = defaults.integer(forKey: "Player_SavedRepeat")
         if let rep = RepeatMode(rawValue: repInt) {

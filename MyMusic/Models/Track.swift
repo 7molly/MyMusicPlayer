@@ -18,6 +18,8 @@ struct Track: Identifiable, Codable, Equatable, Hashable {
     var dateAdded: Date = Date()
     /// Относительное имя файла анимированной обложки в Documents/Covers (например: "uuid.mp4")
     var animatedCoverFileName: String? = nil
+    /// Флаг, обозначающий видеофайл (хранится во вкладке «Видео» и проигрывается видеоплеером)
+    var isVideo: Bool = false
 
     // Исходные метаданные файла (для кнопки «Вернуть исходные данные»)
     var originalTitle: String? = nil
@@ -25,6 +27,34 @@ struct Track: Identifiable, Codable, Equatable, Hashable {
     var originalAlbumName: String? = nil
     var originalTrackNumber: Int? = nil
     var originalArtworkData: Data? = nil
+
+    enum CodingKeys: String, CodingKey {
+        case id, title, artist, albumName, albumID, relativeFilePath, bookmarkData
+        case duration, trackNumber, artworkData, dateAdded, animatedCoverFileName, isVideo
+        case originalTitle, originalArtist, originalAlbumName, originalTrackNumber, originalArtworkData
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.id = try c.decodeIfPresent(UUID.self, forKey: .id) ?? UUID()
+        self.title = try c.decodeIfPresent(String.self, forKey: .title) ?? ""
+        self.artist = try c.decodeIfPresent(String.self, forKey: .artist) ?? "Неизвестный исполнитель"
+        self.albumName = try c.decodeIfPresent(String.self, forKey: .albumName) ?? "Неизвестный альбом"
+        self.albumID = try c.decodeIfPresent(UUID.self, forKey: .albumID)
+        self.relativeFilePath = try c.decodeIfPresent(String.self, forKey: .relativeFilePath) ?? ""
+        self.bookmarkData = try c.decodeIfPresent(Data.self, forKey: .bookmarkData)
+        self.duration = try c.decodeIfPresent(TimeInterval.self, forKey: .duration) ?? 0.0
+        self.trackNumber = try c.decodeIfPresent(Int.self, forKey: .trackNumber) ?? 1
+        self.artworkData = try c.decodeIfPresent(Data.self, forKey: .artworkData)
+        self.dateAdded = try c.decodeIfPresent(Date.self, forKey: .dateAdded) ?? Date()
+        self.animatedCoverFileName = try c.decodeIfPresent(String.self, forKey: .animatedCoverFileName)
+        self.isVideo = try c.decodeIfPresent(Bool.self, forKey: .isVideo) ?? false
+        self.originalTitle = try c.decodeIfPresent(String.self, forKey: .originalTitle)
+        self.originalArtist = try c.decodeIfPresent(String.self, forKey: .originalArtist)
+        self.originalAlbumName = try c.decodeIfPresent(String.self, forKey: .originalAlbumName)
+        self.originalTrackNumber = try c.decodeIfPresent(Int.self, forKey: .originalTrackNumber)
+        self.originalArtworkData = try c.decodeIfPresent(Data.self, forKey: .originalArtworkData)
+    }
 
     init(id: UUID = UUID(),
          title: String,
@@ -38,6 +68,7 @@ struct Track: Identifiable, Codable, Equatable, Hashable {
          artworkData: Data? = nil,
          dateAdded: Date = Date(),
          animatedCoverFileName: String? = nil,
+         isVideo: Bool = false,
          originalTitle: String? = nil,
          originalArtist: String? = nil,
          originalAlbumName: String? = nil,
@@ -55,6 +86,7 @@ struct Track: Identifiable, Codable, Equatable, Hashable {
         self.artworkData = artworkData
         self.dateAdded = dateAdded
         self.animatedCoverFileName = animatedCoverFileName
+        self.isVideo = isVideo
         self.originalTitle = originalTitle ?? title
         self.originalArtist = originalArtist ?? artist
         self.originalAlbumName = originalAlbumName ?? albumName
@@ -149,8 +181,61 @@ struct Track: Identifiable, Codable, Equatable, Hashable {
         let finalArtist = fileArtist ?? originalArtist ?? "Неизвестный исполнитель"
         let finalAlbum = fileAlbum ?? originalAlbumName ?? "Неизвестный альбом"
         let finalArtwork = fileArtwork ?? originalArtworkData
+        let parsedTrackNumber = await Track.extractTrackNumber(from: asset, fileName: fallbackTitle)
 
-        return (finalTitle, finalArtist, finalAlbum, originalTrackNumber ?? 1, finalArtwork)
+        return (finalTitle, finalArtist, finalAlbum, parsedTrackNumber ?? originalTrackNumber ?? 1, finalArtwork)
+    }
+
+    /// Извлекает номер трека из метаданных AVAsset (ID3 TRCK, iTunes trkn) или из префикса имени файла («01 - Title»)
+    static func extractTrackNumber(from asset: AVAsset, fileName: String) async -> Int? {
+        if let allMetadata = try? await asset.load(.metadata) {
+            for item in allMetadata {
+                let idStr = (item.identifier?.rawValue ?? "").lowercased()
+                let keyStr = (item.key as? String)?.lowercased() ?? ""
+                let isTrackKey = idStr.contains("trck") ||
+                                 idStr.contains("trkn") ||
+                                 idStr.contains("tracknumber") ||
+                                 keyStr == "trck" ||
+                                 keyStr == "trkn" ||
+                                 keyStr == "tracknumber"
+                guard isTrackKey else { continue }
+
+                if let numVal = try? await item.load(.numberValue) {
+                    let v = numVal.intValue
+                    if v > 0 && v < 1000 { return v }
+                }
+                if let strVal = try? await item.load(.stringValue) {
+                    let prefix = strVal.split(separator: "/").first.map(String.init) ?? strVal
+                    let digits = prefix.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if let v = Int(digits), v > 0 && v < 1000 {
+                        return v
+                    }
+                }
+                if let dataVal = try? await item.load(.dataValue), dataVal.count >= 4 {
+                    // Формат iTunes trkn: [0, 0, hi, lo, ...]
+                    let v = (Int(dataVal[2]) << 8) | Int(dataVal[3])
+                    if v > 0 && v < 1000 {
+                        return v
+                    }
+                }
+            }
+        }
+        return leadingTrackNumber(inFileName: fileName)
+    }
+
+    /// Парсит номер трека в начале имени файла («01 - Title», «02. Title», «03 Title»)
+    static func leadingTrackNumber(inFileName rawName: String) -> Int? {
+        let trimmed = rawName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        let pattern = #"^(\d{1,3})\s*(?:[-._)]|\s)\s*\S"#
+        guard let regex = try? NSRegularExpression(pattern: pattern),
+              let match = regex.firstMatch(in: trimmed, range: NSRange(trimmed.startIndex..., in: trimmed)),
+              let range = Range(match.range(at: 1), in: trimmed),
+              let num = Int(trimmed[range]),
+              num > 0 && num < 1000 else {
+            return nil
+        }
+        return num
     }
 
     /// Форматированная длительность трека вида "3:45" или "1:02:15"

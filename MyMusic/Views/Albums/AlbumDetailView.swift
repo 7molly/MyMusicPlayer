@@ -4,7 +4,9 @@ import SwiftUI
 struct AlbumDetailView: View {
     @EnvironmentObject private var libraryStore: LibraryStore
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.colorScheme) private var colorScheme
     let album: Album
+    var isPresentedInSheet: Bool = false
 
     @ObservedObject var playerVM = PlayerViewModel.shared
     @ObservedObject private var themeManager = ThemeManager.shared
@@ -30,41 +32,70 @@ struct AlbumDetailView: View {
     }
 
     var body: some View {
-        ScrollView {
-            VStack(spacing: 20) {
-                // Шапка альбома с обложкой
-                VStack(spacing: 12) {
-                    ZStack {
-                        ArtworkView(data: currentAlbum.resolvedArtworkData, cornerRadius: 16, targetPixelSize: 1000)
+        let screenW = PlayerLayoutCalculator.standard.screenW
+        let topInset = PlayerLayoutCalculator.standard.topInset
+        let hasVisualCover = (currentAlbum.resolvedArtworkData?.isEmpty == false) || (currentAlbum.resolvedAnimatedCoverURL != nil)
+        let heroHeight = isPresentedInSheet ? max(screenW * 0.90, 340) : max(screenW * 1.12, 420)
 
-                        if let url = currentAlbum.resolvedAnimatedCoverURL,
-                           coverManager.canPlayAnimation,
-                           sheetState.expansion < 0.1 {
-                            AnimatedCoverPlayerView(
-                                url: url,
-                                cornerRadius: 16,
-                                isPlaying: true
-                            )
+        ScrollView {
+            VStack(spacing: 16) {
+                if hasVisualCover {
+                    StretchyArtworkHeader(
+                        artworkData: currentAlbum.resolvedArtworkData,
+                        animatedURL: currentAlbum.resolvedAnimatedCoverURL,
+                        canPlayAnimation: coverManager.canPlayAnimation && !sheetState.isExpanded && !sheetState.isTransitioning,
+                        scrollCoordinateSpace: "albumScroll",
+                        screenWidth: screenW,
+                        heroHeight: heroHeight
+                    ) {
+                        VStack(spacing: 6) {
+                            Text(currentAlbum.title)
+                                .font(.title2)
+                                .fontWeight(.bold)
+                                .multilineTextAlignment(.center)
+                                .lineLimit(2)
+                                .minimumScaleFactor(0.85)
+                                .foregroundStyle(.primary)
+                                .shadow(color: colorScheme == .dark ? Color.black.opacity(0.35) : .clear, radius: 8, x: 0, y: 2)
+                                .padding(.horizontal)
+
+                            Text(currentAlbum.artist)
+                                .font(.title3)
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+
+                            Text("\(currentAlbum.formattedTrackCount) • \(currentAlbum.formattedDuration)")
+                                .font(.footnote)
+                                .foregroundStyle(.secondary)
+                                .padding(.top, 2)
                         }
                     }
-                    .frame(width: 220, height: 220)
-                    .shadow(color: .black.opacity(0.2), radius: 16, x: 0, y: 8)
+                } else {
+                    // Компактная заглушка, если у альбома нет обложки
+                    VStack(spacing: 12) {
+                        ArtworkView(data: nil, cornerRadius: 16, targetPixelSize: 600)
+                            .frame(width: 190, height: 190)
+                            .shadow(color: .black.opacity(0.25), radius: 14, x: 0, y: 8)
 
-                    Text(currentAlbum.title)
-                        .font(.title2)
-                        .fontWeight(.bold)
-                        .multilineTextAlignment(.center)
-                        .padding(.horizontal)
+                        Text(currentAlbum.title)
+                            .font(.title2)
+                            .fontWeight(.bold)
+                            .multilineTextAlignment(.center)
+                            .lineLimit(2)
+                            .minimumScaleFactor(0.85)
+                            .padding(.horizontal)
 
-                    Text(currentAlbum.artist)
-                        .font(.title3)
-                        .foregroundStyle(.secondary)
+                        Text(currentAlbum.artist)
+                            .font(.title3)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
 
-                    Text("\(currentAlbum.formattedTrackCount) • \(currentAlbum.formattedDuration)")
-                        .font(.footnote)
-                        .foregroundStyle(.secondary)
+                        Text("\(currentAlbum.formattedTrackCount) • \(currentAlbum.formattedDuration)")
+                            .font(.footnote)
+                            .foregroundStyle(.secondary)
+                    }
+                    .padding(.top, isPresentedInSheet ? 20 : (topInset + 58))
                 }
-                .padding(.top, 10)
 
                 // Кнопки «Слушать» и «Перемешать»
                 HStack(spacing: 16) {
@@ -101,6 +132,7 @@ struct AlbumDetailView: View {
                     }
                 }
                 .padding(.horizontal)
+                .padding(.bottom, 4)
 
                 Divider()
                     .padding(.horizontal)
@@ -139,6 +171,8 @@ struct AlbumDetailView: View {
                 .padding(.bottom, 20)
             }
         }
+        .coordinateSpace(name: "albumScroll")
+        .ignoresSafeArea(edges: isPresentedInSheet ? [] : .top)
         .safeAreaInset(edge: .bottom) {
             Color.clear.frame(height: playerVM.currentTrack != nil ? 144 : 76)
         }
@@ -190,5 +224,132 @@ struct AlbumDetailView: View {
             playerVM.currentTrack = nil
         }
         libraryStore.deleteTrack(track)
+    }
+}
+
+/// Общая шапка с растянутой на всю ширину обложкой, pull-to-stretch и размытыми границами (для альбомов и плейлистов)
+struct StretchyArtworkHeader<HeaderContent: View>: View {
+    let artworkData: Data?
+    var animatedURL: URL? = nil
+    var canPlayAnimation: Bool = false
+    let scrollCoordinateSpace: String
+    let screenWidth: CGFloat
+    let heroHeight: CGFloat
+    @ViewBuilder let headerContent: () -> HeaderContent
+
+    var body: some View {
+        ZStack(alignment: .bottom) {
+            GeometryReader { geo in
+                let minY = geo.frame(in: .named(scrollCoordinateSpace)).minY
+                let pullOffset = max(0, minY)
+
+                AlbumHeroArtworkView(
+                    artworkData: artworkData,
+                    animatedURL: animatedURL,
+                    canPlayAnimation: canPlayAnimation
+                )
+                .frame(width: screenWidth, height: heroHeight + pullOffset)
+                .offset(y: minY > 0 ? -minY : 0)
+            }
+            .frame(width: screenWidth, height: heroHeight)
+
+            headerContent()
+                .padding(.horizontal, 16)
+                .padding(.bottom, 10)
+        }
+        .frame(width: screenWidth)
+    }
+}
+
+/// Растянутая на всю ширину hero-обложка альбома/плейлиста с мягким размытием и растворением по границам
+struct AlbumHeroArtworkView: View {
+    let artworkData: Data?
+    let animatedURL: URL?
+    let canPlayAnimation: Bool
+
+    var body: some View {
+        ZStack {
+            // Основная чёткая растянутая обложка
+            ArtworkView(data: artworkData, cornerRadius: 0, targetPixelSize: 1200)
+
+            if let url = animatedURL, canPlayAnimation {
+                AnimatedCoverPlayerView(
+                    url: url,
+                    cornerRadius: 0,
+                    isPlaying: true
+                )
+            }
+
+            // Лёгкое размытие по границам (центр остаётся максимально чётким)
+            ArtworkView(data: artworkData, cornerRadius: 0, targetPixelSize: 600)
+                .scaleEffect(1.06)
+                .blur(radius: 18)
+                .mask(
+                    ZStack {
+                        LinearGradient(
+                            stops: [
+                                .init(color: .white.opacity(0.65), location: 0.0),
+                                .init(color: .clear, location: 0.14),
+                                .init(color: .clear, location: 0.54),
+                                .init(color: .white, location: 0.84),
+                                .init(color: .white, location: 1.0)
+                            ],
+                            startPoint: .top,
+                            endPoint: .bottom
+                        )
+
+                        LinearGradient(
+                            stops: [
+                                .init(color: .white.opacity(0.55), location: 0.0),
+                                .init(color: .clear, location: 0.07),
+                                .init(color: .clear, location: 0.93),
+                                .init(color: .white.opacity(0.55), location: 1.0)
+                            ],
+                            startPoint: .leading,
+                            endPoint: .trailing
+                        )
+                    }
+                )
+                .allowsHitTesting(false)
+
+            // Верхний лёгкий градиент для контрастности статус-бара и кнопок навигации
+            LinearGradient(
+                stops: [
+                    .init(color: Color.black.opacity(0.45), location: 0.0),
+                    .init(color: Color.black.opacity(0.18), location: 0.14),
+                    .init(color: .clear, location: 0.28)
+                ],
+                startPoint: .top,
+                endPoint: .bottom
+            )
+            .allowsHitTesting(false)
+
+            // Мягкое растворение боковых кромок в основной фон
+            LinearGradient(
+                stops: [
+                    .init(color: Color(uiColor: .systemBackground).opacity(0.45), location: 0.0),
+                    .init(color: .clear, location: 0.05),
+                    .init(color: .clear, location: 0.95),
+                    .init(color: Color(uiColor: .systemBackground).opacity(0.45), location: 1.0)
+                ],
+                startPoint: .leading,
+                endPoint: .trailing
+            )
+            .allowsHitTesting(false)
+
+            // Нижний плавный переход в цвет основного фона под названием и треками
+            LinearGradient(
+                stops: [
+                    .init(color: .clear, location: 0.42),
+                    .init(color: Color(uiColor: .systemBackground).opacity(0.62), location: 0.66),
+                    .init(color: Color(uiColor: .systemBackground).opacity(0.92), location: 0.84),
+                    .init(color: Color(uiColor: .systemBackground), location: 1.0)
+                ],
+                startPoint: .top,
+                endPoint: .bottom
+            )
+            .allowsHitTesting(false)
+        }
+        .clipped()
     }
 }

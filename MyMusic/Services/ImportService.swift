@@ -134,7 +134,7 @@ final class ImportService: ObservableObject {
             importProgress = Double(index) / total
 
             do {
-                if let trackInfo = try await processSingleAudioFile(sourceURL: url) {
+                if let trackInfo = try await processSingleAudioFile(sourceURL: url, fallbackTrackNumber: index + 1) {
                     currentBatch.append(trackInfo)
                     totalImportedCount += 1
 
@@ -230,7 +230,7 @@ final class ImportService: ObservableObject {
             importProgress = Double(index) / total
 
             do {
-                if let info = try await processSingleAudioFile(sourceURL: fileURL) {
+                if let info = try await processSingleAudioFile(sourceURL: fileURL, fallbackTrackNumber: index + 1) {
                     currentBatch.append(info.track)
                     totalProcessedCount += 1
 
@@ -291,7 +291,7 @@ final class ImportService: ObservableObject {
     }
 
     // MARK: - Обработка отдельного аудиофайла
-    private func processSingleAudioFile(sourceURL: URL) async throws -> (track: Track, albumTitle: String, albumArtist: String, artwork: Data?)? {
+    private func processSingleAudioFile(sourceURL: URL, fallbackTrackNumber: Int = 1) async throws -> (track: Track, albumTitle: String, albumArtist: String, artwork: Data?)? {
         guard supportedExtensions.contains(sourceURL.pathExtension.lowercased()) else {
             return nil
         }
@@ -396,6 +396,7 @@ final class ImportService: ObservableObject {
         let finalTitle = (title?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false) ? title! : fallbackTitle
         let finalArtist = (artist?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false) ? artist! : "Неизвестный исполнитель"
         let finalAlbum = (albumName?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false) ? albumName! : "Неизвестный альбом"
+        let finalTrackNumber = await Track.extractTrackNumber(from: asset, fileName: fallbackTitle) ?? fallbackTrackNumber
 
         let track = Track(
             id: trackID,
@@ -405,6 +406,7 @@ final class ImportService: ObservableObject {
             relativeFilePath: relativePath,
             bookmarkData: bookmarkData,
             duration: duration,
+            trackNumber: finalTrackNumber,
             artworkData: artworkData
         )
 
@@ -425,7 +427,7 @@ final class ImportService: ObservableObject {
                 results.append(fileURL)
             }
         }
-        return results.sorted { $0.lastPathComponent < $1.lastPathComponent }
+        return results.sorted { $0.lastPathComponent.localizedStandardCompare($1.lastPathComponent) == .orderedAscending }
     }
 }
 
@@ -466,10 +468,138 @@ final class SoundCloudRedirectDelegate: NSObject, URLSessionTaskDelegate {
     }
 }
 
+// MARK: - Автоопределение платформы по ссылке (SoundCloud / YouTube)
+enum ImportLinkPlatform {
+    case soundcloud
+    case youtube
+
+    static func detect(from rawString: String) -> ImportLinkPlatform? {
+        let clean = rawString.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !clean.isEmpty else { return nil }
+        if clean.contains("soundcloud.com") || clean.contains("snd.sc") {
+            return .soundcloud
+        }
+        if clean.contains("youtube.com") || clean.contains("youtu.be") {
+            return .youtube
+        }
+        return nil
+    }
+
+    var displayName: String {
+        switch self {
+        case .soundcloud: return "SoundCloud"
+        case .youtube: return "YouTube"
+        }
+    }
+
+    var badgeText: String {
+        switch self {
+        case .soundcloud: return "SoundCloud • трек или альбом (MP3 320)"
+        case .youtube: return "YouTube • аудиодорожка (AAC M4A)"
+        }
+    }
+
+    var tintColor: Color {
+        switch self {
+        case .soundcloud: return .orange
+        case .youtube: return .red
+        }
+    }
+
+    var iconName: String {
+        switch self {
+        case .soundcloud: return "waveform.circle.fill"
+        case .youtube: return "play.rectangle.fill"
+        }
+    }
+}
+
+enum YouTubeImportFormat: String, CaseIterable, Identifiable {
+    case audio = "Аудио (M4A)"
+    case video = "Видео (MP4)"
+    var id: String { rawValue }
+}
+
 // MARK: - Результат разрешения ссылки SoundCloud
 enum SoundCloudResolvedItem {
     case track([String: Any])
     case playlist([String: Any])
+}
+
+private struct YouTubeClientProfile {
+    let clientName: String
+    let clientVersion: String
+    let clientIdHeader: String
+    let deviceMake: String
+    let deviceModel: String
+    let osName: String
+    let osVersion: String
+    let androidSdkVersion: Int?
+    let userAgent: String
+
+    static let allProfiles: [YouTubeClientProfile] = [
+        YouTubeClientProfile(
+            clientName: "IOS",
+            clientVersion: "20.10.4",
+            clientIdHeader: "5",
+            deviceMake: "Apple",
+            deviceModel: "iPhone16,2",
+            osName: "iPhone",
+            osVersion: "18.3.2.22D82",
+            androidSdkVersion: nil,
+            userAgent: "com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)"
+        ),
+        YouTubeClientProfile(
+            clientName: "ANDROID",
+            clientVersion: "20.10.38",
+            clientIdHeader: "3",
+            deviceMake: "Google",
+            deviceModel: "Pixel 8",
+            osName: "Android",
+            osVersion: "14",
+            androidSdkVersion: 34,
+            userAgent: "com.google.android.youtube/20.10.38 (Linux; U; Android 14) gzip"
+        ),
+        YouTubeClientProfile(
+            clientName: "ANDROID_VR",
+            clientVersion: "1.62.27",
+            clientIdHeader: "28",
+            deviceMake: "Oculus",
+            deviceModel: "Quest 3",
+            osName: "Android",
+            osVersion: "12L",
+            androidSdkVersion: 32,
+            userAgent: "com.google.android.apps.youtube.vr.oculus/1.62.27 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip"
+        )
+    ]
+}
+
+private struct YouTubeResolvedStream {
+    enum Kind {
+        case directAudioMP4
+        case muxedVideoMP4
+        case adaptiveVideoMP4
+        case hlsManifest
+    }
+
+    let url: URL
+    let kind: Kind
+    let userAgent: String
+    let bitrate: Int
+    let height: Int
+}
+
+private struct YouTubeResolvedVideo {
+    let videoId: String
+    let title: String
+    let artist: String
+    let fallbackDuration: TimeInterval
+    let artworkUrls: [String]
+    let streams: [YouTubeResolvedStream]
+    let audioStreams: [YouTubeResolvedStream]
+    let adaptiveVideoStreams: [YouTubeResolvedStream]
+    let muxedVideoStreams: [YouTubeResolvedStream]
+    let hlsStreams: [YouTubeResolvedStream]
 }
 
 // MARK: - Загрузчик треков и альбомов из SoundCloud (MP3 320 kbps)
@@ -492,6 +622,14 @@ final class SoundCloudDownloader: ObservableObject {
         isDownloading = false
         progress = 0.0
         statusMessage = ""
+        errorMessage = nil
+        lastImportedTrack = nil
+        lastImportedPlaylist = nil
+        lastImportedTracksCount = 0
+    }
+
+    func clearCompletedResult() {
+        guard !isDownloading else { return }
         errorMessage = nil
         lastImportedTrack = nil
         lastImportedPlaylist = nil
@@ -969,6 +1107,7 @@ final class SoundCloudDownloader: ObservableObject {
                     relativeFilePath: relativePath,
                     bookmarkData: bookmarkData,
                     duration: finalDuration,
+                    trackNumber: index + 1,
                     artworkData: trackArtworkData
                 )
                 downloadedTracks.append(track)
@@ -1050,10 +1189,34 @@ final class SoundCloudDownloader: ObservableObject {
         progress = 0.92
         statusMessage = "Сохранение трека в папку альбома..."
 
-        // Создаём отдельную изолированную папку трека с уникальным UUID
+        return try await saveImportedAudioData(
+            audioData,
+            fileExtension: fileExtension,
+            title: title,
+            artist: artist,
+            albumTitle: albumTitle,
+            artworkData: artworkData,
+            fallbackDuration: fallbackDuration,
+            targetPlaylist: targetPlaylist,
+            libraryStore: libraryStore
+        )
+    }
+
+    /// Общее сохранение аудиоданных трека в изолированную папку `Library/Music/<UUID>/` и регистрация в `LibraryStore`
+    private func saveImportedAudioData(
+        _ audioData: Data,
+        fileExtension: String,
+        title: String,
+        artist: String,
+        albumTitle: String,
+        artworkData: Data?,
+        fallbackDuration: TimeInterval,
+        targetPlaylist: Playlist?,
+        libraryStore: LibraryStore
+    ) async throws -> Track {
+        let trackID = UUID()
         let fileManager = FileManager.default
         let docs = fileManager.urls(for: .documentDirectory, in: .userDomainMask)[0]
-        let trackID = UUID()
         let trackDir = docs.appendingPathComponent("Library/Music/\(trackID.uuidString)", isDirectory: true)
         if !fileManager.fileExists(atPath: trackDir.path) {
             try fileManager.createDirectory(at: trackDir, withIntermediateDirectories: true)
@@ -1062,9 +1225,102 @@ final class SoundCloudDownloader: ObservableObject {
         let safeTitle = sanitizeName(title)
         let fileName = "\(safeTitle).\(fileExtension)"
         let destinationURL = trackDir.appendingPathComponent(fileName)
-
         try audioData.write(to: destinationURL, options: .atomic)
 
+        return try await registerSavedTrackFile(
+            at: destinationURL,
+            trackID: trackID,
+            fileName: fileName,
+            title: title,
+            artist: artist,
+            albumTitle: albumTitle,
+            artworkData: artworkData,
+            fallbackDuration: fallbackDuration,
+            targetPlaylist: targetPlaylist,
+            libraryStore: libraryStore
+        )
+    }
+
+    /// Сохраняет уже готовый временный аудио- или видеофайл в изолированную папку и регистрирует в `LibraryStore`
+    private func saveImportedAudioFile(
+        from tempFileURL: URL,
+        fileExtension: String,
+        title: String,
+        artist: String,
+        albumTitle: String,
+        artworkData: Data?,
+        fallbackDuration: TimeInterval,
+        targetPlaylist: Playlist?,
+        libraryStore: LibraryStore,
+        isVideo: Bool = false
+    ) async throws -> Track {
+        let trackID = UUID()
+        let fileManager = FileManager.default
+        let docs = fileManager.urls(for: .documentDirectory, in: .userDomainMask)[0]
+        let rootSubdir = isVideo ? "Library/Videos" : "Library/Music"
+        let trackDir = docs.appendingPathComponent("\(rootSubdir)/\(trackID.uuidString)", isDirectory: true)
+        if !fileManager.fileExists(atPath: trackDir.path) {
+            try fileManager.createDirectory(at: trackDir, withIntermediateDirectories: true)
+        }
+
+        let safeTitle = sanitizeName(title)
+        let fileName = "\(safeTitle).\(fileExtension)"
+        let destinationURL = trackDir.appendingPathComponent(fileName)
+        if fileManager.fileExists(atPath: destinationURL.path) {
+            try fileManager.removeItem(at: destinationURL)
+        }
+        try fileManager.moveItem(at: tempFileURL, to: destinationURL)
+
+        let relativePath = "\(rootSubdir)/\(trackID.uuidString)/\(fileName)"
+        let bookmarkData = try? destinationURL.bookmarkData(options: .minimalBookmark)
+
+        var finalDuration = fallbackDuration
+        let asset = AVURLAsset(url: destinationURL)
+        if let cmDuration = try? await asset.load(.duration), cmDuration.seconds.isFinite && cmDuration.seconds > 0 {
+            finalDuration = cmDuration.seconds
+        }
+
+        let track = Track(
+            id: trackID,
+            title: title,
+            artist: artist,
+            albumName: albumTitle,
+            relativeFilePath: relativePath,
+            bookmarkData: bookmarkData,
+            duration: finalDuration,
+            artworkData: artworkData,
+            isVideo: isVideo
+        )
+
+        if isVideo {
+            libraryStore.addVideo(track)
+            statusMessage = "Видео «\(title)» сохранено во вкладку «Видео»!"
+        } else {
+            libraryStore.addTracks([track], forAlbum: albumTitle, artist: artist, artwork: artworkData)
+            if let playlist = targetPlaylist {
+                libraryStore.addTrack(track, to: playlist)
+            }
+            statusMessage = "Трек «\(title)» успешно импортирован!"
+        }
+
+        progress = 1.0
+        lastImportedTrack = track
+        isDownloading = false
+        return track
+    }
+
+    private func registerSavedTrackFile(
+        at destinationURL: URL,
+        trackID: UUID,
+        fileName: String,
+        title: String,
+        artist: String,
+        albumTitle: String,
+        artworkData: Data?,
+        fallbackDuration: TimeInterval,
+        targetPlaylist: Playlist?,
+        libraryStore: LibraryStore
+    ) async throws -> Track {
         let relativePath = "Library/Music/\(trackID.uuidString)/\(fileName)"
         let bookmarkData = try? destinationURL.bookmarkData(options: .minimalBookmark)
 
@@ -1137,26 +1393,38 @@ final class SoundCloudDownloader: ObservableObject {
         return nil
     }
 
-    /// Главный метод импорта: принимает ссылку на любой трек или альбом SoundCloud
+    /// Главный метод импорта: автоматически определяет платформу (SoundCloud или YouTube)
     @discardableResult
     func importTrackOrAlbum(
-        from soundcloudUrl: String,
+        from rawUrl: String,
+        youTubeFormat: YouTubeImportFormat = .audio,
         targetPlaylist: Playlist? = nil,
         libraryStore: LibraryStore
     ) async throws -> (tracks: [Track], playlist: Playlist?) {
+        let trimmedUrl = rawUrl.trimmingCharacters(in: .whitespacesAndNewlines)
         isDownloading = true
         progress = 0.05
-        statusMessage = "Подключение к SoundCloud..."
         errorMessage = nil
         lastImportedTrack = nil
         lastImportedPlaylist = nil
         lastImportedTracksCount = 0
 
+        if ImportLinkPlatform.detect(from: trimmedUrl) == .youtube {
+            let track = try await importYouTubeTrack(
+                from: trimmedUrl,
+                format: youTubeFormat,
+                targetPlaylist: targetPlaylist,
+                libraryStore: libraryStore
+            )
+            return ([track], nil)
+        }
+
+        statusMessage = "Подключение к SoundCloud..."
         let clientId = await getClientId()
         progress = 0.12
         statusMessage = "Поиск метаданных..."
 
-        let item = try await resolveItem(from: soundcloudUrl, clientId: clientId)
+        let item = try await resolveItem(from: trimmedUrl, clientId: clientId)
 
         switch item {
         case .playlist(let playlistDict):
@@ -1177,6 +1445,674 @@ final class SoundCloudDownloader: ObservableObject {
         }
     }
 
+    // MARK: - Импорт аудио или видео с YouTube (InnerTube + fallback)
+
+    private func importYouTubeTrack(
+        from rawUrl: String,
+        format: YouTubeImportFormat,
+        targetPlaylist: Playlist?,
+        libraryStore: LibraryStore
+    ) async throws -> Track {
+        statusMessage = "Анализ ссылки YouTube..."
+        guard let videoId = extractYouTubeVideoID(from: rawUrl) else {
+            throw NSError(
+                domain: "YouTube",
+                code: 400,
+                userInfo: [NSLocalizedDescriptionKey: "Не удалось распознать видео в ссылке YouTube. Вставьте ссылку на конкретный ролик или трек."]
+            )
+        }
+
+        progress = 0.15
+        statusMessage = "Получение метаданных YouTube..."
+
+        let resolvedCandidates = await resolveYouTubeCandidates(videoId: videoId)
+        guard let primaryInfo = resolvedCandidates.first else {
+            throw NSError(
+                domain: "YouTube",
+                code: 404,
+                userInfo: [NSLocalizedDescriptionKey: "Не удалось получить потоки с YouTube. Возможно, видео имеет возрастные ограничения или недоступно."]
+            )
+        }
+
+        progress = 0.28
+        statusMessage = "Загрузка обложки (2000×2000)..."
+        let artworkData = await fetchYouTubeArtworkData(candidateUrls: primaryInfo.artworkUrls, videoId: videoId)
+
+        let isVideo = (format == .video)
+        progress = 0.40
+        statusMessage = isVideo ? "Загрузка видео YouTube..." : "Загрузка аудиопотока YouTube..."
+
+        var exportedMediaURL: URL? = nil
+        var lastError: Error? = nil
+
+        for candidate in resolvedCandidates where exportedMediaURL == nil {
+            do {
+                if isVideo {
+                    exportedMediaURL = try await downloadAndPrepareYouTubeVideo(candidate: candidate, videoId: videoId)
+                } else {
+                    for stream in candidate.streams {
+                        do {
+                            exportedMediaURL = try await downloadAndPrepareYouTubeAudio(stream: stream, videoId: videoId)
+                            break
+                        } catch {
+                            lastError = error
+                        }
+                    }
+                }
+            } catch {
+                lastError = error
+            }
+        }
+
+        guard let readyTempURL = exportedMediaURL else {
+            throw lastError ?? NSError(
+                domain: "YouTube",
+                code: 500,
+                userInfo: [NSLocalizedDescriptionKey: isVideo ? "Не удалось скачать видео с YouTube." : "Не удалось скачать аудиодорожку с YouTube."]
+            )
+        }
+
+        defer {
+            try? FileManager.default.removeItem(at: readyTempURL)
+        }
+
+        progress = 0.90
+        statusMessage = isVideo ? "Сохранение во вкладку «Видео»..." : "Сохранение трека в медиатеку..."
+
+        return try await saveImportedAudioFile(
+            from: readyTempURL,
+            fileExtension: isVideo ? "mp4" : "m4a",
+            title: primaryInfo.title,
+            artist: primaryInfo.artist,
+            albumTitle: isVideo ? "Видео" : "YouTube",
+            artworkData: artworkData,
+            fallbackDuration: primaryInfo.fallbackDuration,
+            targetPlaylist: isVideo ? nil : targetPlaylist,
+            libraryStore: libraryStore,
+            isVideo: isVideo
+        )
+    }
+
+    private func extractYouTubeVideoID(from rawUrlString: String) -> String? {
+        var prepared = rawUrlString.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !prepared.lowercased().hasPrefix("http://") && !prepared.lowercased().hasPrefix("https://") {
+            prepared = "https://" + prepared
+        }
+
+        guard let components = URLComponents(string: prepared),
+              let host = components.host?.lowercased() else {
+            return nil
+        }
+
+        var candidateId: String? = nil
+
+        if host.contains("youtu.be") {
+            let parts = components.path.split(separator: "/").map(String.init)
+            candidateId = parts.first
+        } else if host.contains("youtube.com") {
+            if let vParam = components.queryItems?.first(where: { $0.name == "v" })?.value, !vParam.isEmpty {
+                candidateId = vParam
+            } else {
+                let parts = components.path.split(separator: "/").map(String.init)
+                if parts.count >= 2 && ["shorts", "live", "embed", "v"].contains(parts[0].lowercased()) {
+                    candidateId = parts[1]
+                }
+            }
+        }
+
+        guard let cleaned = candidateId?.trimmingCharacters(in: .whitespacesAndNewlines),
+              (6...20).contains(cleaned.count),
+              cleaned.range(of: #"^[A-Za-z0-9_-]+$"#, options: .regularExpression) != nil else {
+            return nil
+        }
+
+        return cleaned
+    }
+
+    private func resolveYouTubeCandidates(videoId: String) async -> [YouTubeResolvedVideo] {
+        var results: [YouTubeResolvedVideo] = []
+
+        for profile in YouTubeClientProfile.allProfiles {
+            if let resolved = await fetchYouTubeInnerTube(videoId: videoId, profile: profile),
+               !resolved.streams.isEmpty {
+                results.append(resolved)
+                // Если уже есть прямой audio/mp4 поток, не тратим время на все профили сразу,
+                // кроме 1 запасного на случай CDN 403 при скачивании.
+                if results.contains(where: { $0.streams.contains(where: { $0.kind == .directAudioMP4 }) }) && results.count >= 2 {
+                    return results
+                }
+            }
+        }
+
+        if results.isEmpty, let htmlFallback = await fetchYouTubeWatchPage(videoId: videoId), !htmlFallback.streams.isEmpty {
+            results.append(htmlFallback)
+        }
+
+        return results
+    }
+
+    private func fetchYouTubeInnerTube(videoId: String, profile: YouTubeClientProfile) async -> YouTubeResolvedVideo? {
+        guard let endpoint = URL(string: "https://www.youtube.com/youtubei/v1/player?prettyPrint=false") else { return nil }
+
+        var clientInfo: [String: Any] = [
+            "clientName": profile.clientName,
+            "clientVersion": profile.clientVersion,
+            "deviceMake": profile.deviceMake,
+            "deviceModel": profile.deviceModel,
+            "osName": profile.osName,
+            "osVersion": profile.osVersion,
+            "hl": "ru",
+            "gl": "US"
+        ]
+        if let sdk = profile.androidSdkVersion {
+            clientInfo["androidSdkVersion"] = sdk
+        }
+
+        let payload: [String: Any] = [
+            "videoId": videoId,
+            "contentCheckOk": true,
+            "racyCheckOk": true,
+            "context": [
+                "client": clientInfo
+            ]
+        ]
+
+        guard let bodyData = try? JSONSerialization.data(withJSONObject: payload) else { return nil }
+
+        var request = URLRequest(url: endpoint)
+        request.httpMethod = "POST"
+        request.httpBody = bodyData
+        request.timeoutInterval = 12.0
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.setValue(profile.userAgent, forHTTPHeaderField: "User-Agent")
+        request.setValue(profile.clientIdHeader, forHTTPHeaderField: "X-YouTube-Client-Name")
+        request.setValue(profile.clientVersion, forHTTPHeaderField: "X-YouTube-Client-Version")
+
+        guard let (data, response) = try? await URLSession.shared.data(for: request),
+              let httpResp = response as? HTTPURLResponse,
+              httpResp.statusCode == 200,
+              let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            return nil
+        }
+
+        return parseYouTubePlayerJSON(json, videoId: videoId, userAgent: profile.userAgent)
+    }
+
+    private func fetchYouTubeWatchPage(videoId: String) async -> YouTubeResolvedVideo? {
+        guard let url = URL(string: "https://www.youtube.com/watch?v=\(videoId)&hl=en") else { return nil }
+        var request = URLRequest(url: url)
+        request.setValue(desktopUserAgent, forHTTPHeaderField: "User-Agent")
+        request.setValue("en-US,en;q=0.9", forHTTPHeaderField: "Accept-Language")
+        request.timeoutInterval = 12.0
+
+        guard let (data, response) = try? await URLSession.shared.data(for: request),
+              let httpResp = response as? HTTPURLResponse,
+              httpResp.statusCode == 200,
+              let html = String(data: data, encoding: .utf8),
+              let playerJSON = extractBalancedJSON(in: html, marker: "ytInitialPlayerResponse =") else {
+            return nil
+        }
+
+        return parseYouTubePlayerJSON(playerJSON, videoId: videoId, userAgent: desktopUserAgent)
+    }
+
+    private func extractBalancedJSON(in text: String, marker: String) -> [String: Any]? {
+        guard let markerRange = text.range(of: marker) else { return nil }
+        let suffix = text[markerRange.upperBound...]
+        guard let braceStart = suffix.firstIndex(of: "{") else { return nil }
+
+        var depth = 0
+        var inString = false
+        var escaped = false
+        var currentIndex = braceStart
+
+        while currentIndex < suffix.endIndex {
+            let ch = suffix[currentIndex]
+            if escaped {
+                escaped = false
+            } else if ch == "\\" && inString {
+                escaped = true
+            } else if ch == "\"" {
+                inString.toggle()
+            } else if !inString {
+                if ch == "{" {
+                    depth += 1
+                } else if ch == "}" {
+                    depth -= 1
+                    if depth == 0 {
+                        let jsonSlice = String(suffix[braceStart...currentIndex])
+                        if let jsonData = jsonSlice.data(using: .utf8),
+                           let parsed = try? JSONSerialization.jsonObject(with: jsonData) as? [String: Any] {
+                            return parsed
+                        }
+                        return nil
+                    }
+                }
+            }
+            currentIndex = suffix.index(after: currentIndex)
+        }
+
+        return nil
+    }
+
+    private func parseYouTubePlayerJSON(
+        _ json: [String: Any],
+        videoId: String,
+        userAgent: String
+    ) -> YouTubeResolvedVideo? {
+        guard let streamingData = json["streamingData"] as? [String: Any] else {
+            return nil
+        }
+
+        let videoDetails = json["videoDetails"] as? [String: Any]
+        let rawTitle = (videoDetails?["title"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let title = (rawTitle?.isEmpty == false ? rawTitle! : "YouTube Track")
+
+        var rawAuthor = (videoDetails?["author"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "YouTube"
+        if rawAuthor.hasSuffix(" - Topic") {
+            rawAuthor = String(rawAuthor.dropLast(" - Topic".count)).trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        let artist = rawAuthor.isEmpty ? "YouTube" : rawAuthor
+
+        let lengthSecondsStr = videoDetails?["lengthSeconds"] as? String ?? "0"
+        let fallbackDuration = TimeInterval(lengthSecondsStr) ?? 0.0
+
+        var artworkUrls: [String] = []
+        if let thumbsDict = videoDetails?["thumbnail"] as? [String: Any],
+           let thumbnails = thumbsDict["thumbnails"] as? [[String: Any]] {
+            for thumb in thumbnails.reversed() {
+                if let urlStr = thumb["url"] as? String, !urlStr.isEmpty {
+                    artworkUrls.append(urlStr)
+                }
+            }
+        }
+
+        var audioMP4Streams: [YouTubeResolvedStream] = []
+        var adaptiveVideoMP4Streams: [YouTubeResolvedStream] = []
+        var muxedMP4Streams: [YouTubeResolvedStream] = []
+
+        let adaptiveFormats = (streamingData["adaptiveFormats"] as? [[String: Any]]) ?? []
+        let muxedFormats = (streamingData["formats"] as? [[String: Any]]) ?? []
+
+        for format in adaptiveFormats {
+            guard let rawUrl = format["url"] as? String,
+                  let streamURL = URL(string: rawUrl) else {
+                continue
+            }
+            let mimeType = (format["mimeType"] as? String)?.lowercased() ?? ""
+            let bitrate = (format["bitrate"] as? Int) ?? (format["averageBitrate"] as? Int) ?? 0
+            let height = (format["height"] as? Int) ?? 0
+
+            if mimeType.contains("audio/mp4") {
+                audioMP4Streams.append(
+                    YouTubeResolvedStream(url: streamURL, kind: .directAudioMP4, userAgent: userAgent, bitrate: bitrate, height: 0)
+                )
+            } else if mimeType.contains("video/mp4") && mimeType.contains("avc1") && height > 0 && height <= 1080 {
+                adaptiveVideoMP4Streams.append(
+                    YouTubeResolvedStream(url: streamURL, kind: .adaptiveVideoMP4, userAgent: userAgent, bitrate: bitrate, height: height)
+                )
+            }
+        }
+
+        for format in muxedFormats {
+            guard let rawUrl = format["url"] as? String,
+                  let streamURL = URL(string: rawUrl) else {
+                continue
+            }
+            let mimeType = (format["mimeType"] as? String)?.lowercased() ?? ""
+            let bitrate = (format["bitrate"] as? Int) ?? (format["averageBitrate"] as? Int) ?? 0
+            let height = (format["height"] as? Int) ?? 0
+
+            if mimeType.contains("video/mp4") {
+                muxedMP4Streams.append(
+                    YouTubeResolvedStream(url: streamURL, kind: .muxedVideoMP4, userAgent: userAgent, bitrate: bitrate, height: height)
+                )
+            }
+        }
+
+        audioMP4Streams.sort { $0.bitrate > $1.bitrate }
+        // Предпочитаем 720p/1080p H.264 для быстрого скачивания и плавного воспроизведения
+        adaptiveVideoMP4Streams.sort {
+            let lhsPreferred = ($0.height == 720 ? 2 : ($0.height == 1080 ? 1 : 0))
+            let rhsPreferred = ($1.height == 720 ? 2 : ($1.height == 1080 ? 1 : 0))
+            if lhsPreferred != rhsPreferred { return lhsPreferred > rhsPreferred }
+            if $0.height != $1.height { return $0.height > $1.height }
+            return $0.bitrate > $1.bitrate
+        }
+        muxedMP4Streams.sort {
+            if $0.height != $1.height { return $0.height > $1.height }
+            return $0.bitrate > $1.bitrate
+        }
+
+        var hlsStreams: [YouTubeResolvedStream] = []
+        if let hlsStr = streamingData["hlsManifestUrl"] as? String,
+           let hlsURL = URL(string: hlsStr) {
+            hlsStreams.append(YouTubeResolvedStream(url: hlsURL, kind: .hlsManifest, userAgent: userAgent, bitrate: 0, height: 720))
+        }
+
+        let audioPriorityStreams = audioMP4Streams + muxedMP4Streams + hlsStreams
+        guard !audioPriorityStreams.isEmpty || !adaptiveVideoMP4Streams.isEmpty else { return nil }
+
+        return YouTubeResolvedVideo(
+            videoId: videoId,
+            title: title,
+            artist: artist,
+            fallbackDuration: fallbackDuration,
+            artworkUrls: artworkUrls,
+            streams: audioPriorityStreams,
+            audioStreams: audioMP4Streams,
+            adaptiveVideoStreams: adaptiveVideoMP4Streams,
+            muxedVideoStreams: muxedMP4Streams,
+            hlsStreams: hlsStreams
+        )
+    }
+
+    private func fetchYouTubeArtworkData(candidateUrls: [String], videoId: String) async -> Data? {
+        var urlsToTry: [String] = [
+            "https://i.ytimg.com/vi/\(videoId)/maxresdefault.jpg",
+            "https://i.ytimg.com/vi/\(videoId)/sddefault.jpg"
+        ]
+        urlsToTry.append(contentsOf: candidateUrls)
+        urlsToTry.append("https://i.ytimg.com/vi/\(videoId)/hqdefault.jpg")
+
+        for urlStr in urlsToTry {
+            guard let url = URL(string: urlStr) else { continue }
+            var request = URLRequest(url: url)
+            request.setValue(desktopUserAgent, forHTTPHeaderField: "User-Agent")
+            request.timeoutInterval = 10.0
+
+            if let (data, response) = try? await URLSession.shared.data(for: request),
+               let httpResp = response as? HTTPURLResponse,
+               httpResp.statusCode == 200,
+               data.count > 2000,
+               let image = UIImage(data: data),
+               image.size.width >= 300, image.size.height >= 180 {
+                return ArtworkProcessor.processTo2000x2000(image: image) ?? data
+            }
+        }
+
+        return nil
+    }
+
+    private func downloadYouTubeStreamToTempFile(
+        stream: YouTubeResolvedStream,
+        videoId: String,
+        fileExtension: String,
+        progressBase: Double,
+        progressSpan: Double
+    ) async throws -> URL {
+        let tempDir = FileManager.default.temporaryDirectory
+        let rawTempURL = tempDir.appendingPathComponent("yt_dl_\(videoId)_\(UUID().uuidString).\(fileExtension)")
+
+        var request = URLRequest(url: stream.url)
+        request.setValue(stream.userAgent, forHTTPHeaderField: "User-Agent")
+        request.timeoutInterval = 120.0
+
+        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+            let delegate = YouTubeStreamDownloadDelegate(
+                destinationURL: rawTempURL,
+                onProgress: { [weak self] frac in
+                    Task { @MainActor [weak self] in
+                        self?.progress = min(0.88, progressBase + progressSpan * frac)
+                    }
+                },
+                completion: { result in
+                    switch result {
+                    case .success:
+                        continuation.resume(returning: ())
+                    case .failure(let err):
+                        continuation.resume(throwing: err)
+                    }
+                }
+            )
+            let session = URLSession(configuration: .default, delegate: delegate, delegateQueue: nil)
+            delegate.sessionToInvalidate = session
+            let task = session.downloadTask(with: request)
+            task.resume()
+        }
+
+        let fileAttrs = try? FileManager.default.attributesOfItem(atPath: rawTempURL.path)
+        let fileSize = (fileAttrs?[.size] as? NSNumber)?.intValue ?? 0
+        guard fileSize > 4096 else {
+            try? FileManager.default.removeItem(at: rawTempURL)
+            throw NSError(domain: "YouTube", code: 8, userInfo: [NSLocalizedDescriptionKey: "Загруженный файл пуст."])
+        }
+        return rawTempURL
+    }
+
+    private func downloadAndPrepareYouTubeAudio(stream: YouTubeResolvedStream, videoId: String) async throws -> URL {
+        let tempDir = FileManager.default.temporaryDirectory
+        let outputURL = tempDir.appendingPathComponent("yt_ready_\(videoId)_\(UUID().uuidString).m4a")
+
+        switch stream.kind {
+        case .hlsManifest:
+            statusMessage = "Конвертация аудиопотока YouTube..."
+            let asset = AVURLAsset(
+                url: stream.url,
+                options: ["AVURLAssetHTTPHeaderFieldsKey": ["User-Agent": stream.userAgent]]
+            )
+            try await exportAsset(asset: asset, outputURL: outputURL, fileType: .m4a, presetName: AVAssetExportPresetAppleM4A)
+            progress = 0.85
+            return outputURL
+
+        case .directAudioMP4, .muxedVideoMP4, .adaptiveVideoMP4:
+            let rawExt = stream.kind == .directAudioMP4 ? "m4a" : "mp4"
+            let rawTempURL = try await downloadYouTubeStreamToTempFile(
+                stream: stream,
+                videoId: videoId,
+                fileExtension: rawExt,
+                progressBase: 0.40,
+                progressSpan: 0.36
+            )
+            defer { try? FileManager.default.removeItem(at: rawTempURL) }
+
+            progress = 0.72
+            statusMessage = "Подготовка M4A аудио..."
+
+            let asset = AVURLAsset(url: rawTempURL)
+            if stream.kind == .directAudioMP4 {
+                if (try? await exportAsset(asset: asset, outputURL: outputURL, fileType: .m4a, presetName: AVAssetExportPresetPassthrough)) != nil,
+                   (try? AVAudioFile(forReading: outputURL)) != nil {
+                    progress = 0.85
+                    return outputURL
+                }
+                try? FileManager.default.removeItem(at: outputURL)
+
+                if (try? await exportAsset(asset: asset, outputURL: outputURL, fileType: .m4a, presetName: AVAssetExportPresetAppleM4A)) != nil,
+                   (try? AVAudioFile(forReading: outputURL)) != nil {
+                    progress = 0.85
+                    return outputURL
+                }
+                try? FileManager.default.removeItem(at: outputURL)
+
+                _ = try AVAudioFile(forReading: rawTempURL)
+                try FileManager.default.moveItem(at: rawTempURL, to: outputURL)
+                progress = 0.85
+                return outputURL
+            } else {
+                try await exportAsset(asset: asset, outputURL: outputURL, fileType: .m4a, presetName: AVAssetExportPresetAppleM4A)
+                _ = try AVAudioFile(forReading: outputURL)
+                progress = 0.85
+                return outputURL
+            }
+        }
+    }
+
+    private func downloadAndPrepareYouTubeVideo(candidate: YouTubeResolvedVideo, videoId: String) async throws -> URL {
+        let tempDir = FileManager.default.temporaryDirectory
+        let outputURL = tempDir.appendingPathComponent("yt_video_\(videoId)_\(UUID().uuidString).mp4")
+        var lastError: Error? = nil
+
+        // 1. Приоритет: скачиваем рабочую аудиодорожку + HD видео (720p/1080p H.264) -> Passthrough MP4
+        if !candidate.audioStreams.isEmpty && !candidate.adaptiveVideoStreams.isEmpty {
+            var downloadedAudioURL: URL? = nil
+            for audioStream in candidate.audioStreams {
+                do {
+                    statusMessage = "Загрузка аудиодорожки..."
+                    downloadedAudioURL = try await downloadYouTubeStreamToTempFile(
+                        stream: audioStream,
+                        videoId: videoId,
+                        fileExtension: "m4a",
+                        progressBase: 0.40,
+                        progressSpan: 0.16
+                    )
+                    break
+                } catch {
+                    lastError = error
+                }
+            }
+
+            if let rawAudioURL = downloadedAudioURL {
+                defer { try? FileManager.default.removeItem(at: rawAudioURL) }
+                progress = 0.56
+
+                for videoStream in candidate.adaptiveVideoStreams {
+                    do {
+                        statusMessage = "Загрузка видео (\(videoStream.height)p)..."
+                        let rawVideoURL = try await downloadYouTubeStreamToTempFile(
+                            stream: videoStream,
+                            videoId: videoId,
+                            fileExtension: "mp4",
+                            progressBase: 0.56,
+                            progressSpan: 0.26
+                        )
+                        defer { try? FileManager.default.removeItem(at: rawVideoURL) }
+                        progress = 0.82
+
+                        statusMessage = "Объединение видео и звука..."
+                        try await muxVideoAndAudioToMP4(videoURL: rawVideoURL, audioURL: rawAudioURL, outputURL: outputURL)
+                        progress = 0.88
+                        return outputURL
+                    } catch {
+                        try? FileManager.default.removeItem(at: outputURL)
+                        lastError = error
+                    }
+                }
+            }
+        }
+
+        // 2. Резерв: готовый прогрессивный MP4 (уже содержит и видео, и аудио)
+        for muxedStream in candidate.muxedVideoStreams {
+            do {
+                statusMessage = "Загрузка MP4 видео..."
+                let rawMuxedURL = try await downloadYouTubeStreamToTempFile(
+                    stream: muxedStream,
+                    videoId: videoId,
+                    fileExtension: "mp4",
+                    progressBase: 0.40,
+                    progressSpan: 0.44
+                )
+                progress = 0.82
+                let asset = AVURLAsset(url: rawMuxedURL)
+                let videoTracks = try await asset.loadTracks(withMediaType: .video)
+                if !videoTracks.isEmpty {
+                    if FileManager.default.fileExists(atPath: outputURL.path) {
+                        try FileManager.default.removeItem(at: outputURL)
+                    }
+                    try FileManager.default.moveItem(at: rawMuxedURL, to: outputURL)
+                    progress = 0.88
+                    return outputURL
+                }
+                try? FileManager.default.removeItem(at: rawMuxedURL)
+            } catch {
+                lastError = error
+            }
+        }
+
+        // 3. Резерв: HLS поток (iOS InnerTube)
+        for hlsStream in candidate.hlsStreams {
+            do {
+                statusMessage = "Сохранение HLS видео в MP4..."
+                let asset = AVURLAsset(
+                    url: hlsStream.url,
+                    options: ["AVURLAssetHTTPHeaderFieldsKey": ["User-Agent": hlsStream.userAgent]]
+                )
+                try await exportAsset(asset: asset, outputURL: outputURL, fileType: .mp4, presetName: AVAssetExportPreset1280x720)
+                progress = 0.88
+                return outputURL
+            } catch {
+                try? FileManager.default.removeItem(at: outputURL)
+                lastError = error
+            }
+        }
+
+        throw lastError ?? NSError(domain: "YouTube", code: 500, userInfo: [NSLocalizedDescriptionKey: "Не найден совместимый видеопоток MP4."])
+    }
+
+    private func muxVideoAndAudioToMP4(videoURL: URL, audioURL: URL, outputURL: URL) async throws {
+        let composition = AVMutableComposition()
+        let videoAsset = AVURLAsset(url: videoURL)
+        let audioAsset = AVURLAsset(url: audioURL)
+
+        let videoTracks = try await videoAsset.loadTracks(withMediaType: .video)
+        let audioTracks = try await audioAsset.loadTracks(withMediaType: .audio)
+
+        guard let sourceVideo = videoTracks.first, let sourceAudio = audioTracks.first else {
+            throw NSError(domain: "YouTube", code: 15, userInfo: [NSLocalizedDescriptionKey: "Отсутствует видео или аудиодорожка."])
+        }
+
+        let videoDuration = try await videoAsset.load(.duration)
+        let audioDuration = try await audioAsset.load(.duration)
+        let minDuration = CMTimeMinimum(videoDuration, audioDuration)
+
+        if let compVideo = composition.addMutableTrack(withMediaType: .video, preferredTrackID: kCMPersistentTrackID_Invalid) {
+            try compVideo.insertTimeRange(CMTimeRange(start: .zero, duration: minDuration), of: sourceVideo, at: .zero)
+            if let transform = try? await sourceVideo.load(.preferredTransform) {
+                compVideo.preferredTransform = transform
+            }
+        }
+        if let compAudio = composition.addMutableTrack(withMediaType: .audio, preferredTrackID: kCMPersistentTrackID_Invalid) {
+            try compAudio.insertTimeRange(CMTimeRange(start: .zero, duration: minDuration), of: sourceAudio, at: .zero)
+        }
+
+        do {
+            try await exportAsset(asset: composition, outputURL: outputURL, fileType: .mp4, presetName: AVAssetExportPresetPassthrough)
+        } catch {
+            try await exportAsset(asset: composition, outputURL: outputURL, fileType: .mp4, presetName: AVAssetExportPresetHighestQuality)
+        }
+    }
+
+    private func exportAsset(asset: AVAsset, outputURL: URL, fileType: AVFileType, presetName: String) async throws {
+        if FileManager.default.fileExists(atPath: outputURL.path) {
+            try FileManager.default.removeItem(at: outputURL)
+        }
+        guard let exporter = AVAssetExportSession(asset: asset, presetName: presetName) else {
+            throw NSError(domain: "YouTube", code: 10, userInfo: [NSLocalizedDescriptionKey: "Не удалось инициализировать медиаконвертер."])
+        }
+        exporter.outputURL = outputURL
+        exporter.outputFileType = fileType
+        exporter.shouldOptimizeForNetworkUse = true
+
+        if #available(iOS 18.0, *) {
+            try await exporter.export(to: outputURL, as: fileType)
+            return
+        }
+
+        nonisolated(unsafe) let legacyExporter = exporter
+        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+            legacyExporter.exportAsynchronously {
+                switch legacyExporter.status {
+                case .completed:
+                    continuation.resume(returning: ())
+                case .failed, .cancelled:
+                    let err = legacyExporter.error ?? NSError(
+                        domain: "YouTube",
+                        code: 11,
+                        userInfo: [NSLocalizedDescriptionKey: "Ошибка конвертации медиа YouTube."]
+                    )
+                    continuation.resume(throwing: err)
+                default:
+                    let err = legacyExporter.error ?? NSError(
+                        domain: "YouTube",
+                        code: 12,
+                        userInfo: [NSLocalizedDescriptionKey: "Экспорт завершился некорректно."]
+                    )
+                    continuation.resume(throwing: err)
+                }
+            }
+        }
+    }
+
     /// Совместимость для импорта одиночного трека
     @discardableResult
     func importTrack(
@@ -1192,14 +2128,102 @@ final class SoundCloudDownloader: ObservableObject {
     }
 }
 
-// MARK: - Модальное окно импорта из SoundCloud
+private final class YouTubeStreamDownloadDelegate: NSObject, URLSessionDownloadDelegate, @unchecked Sendable {
+    private let destinationURL: URL
+    private let onProgress: @Sendable (Double) -> Void
+    private var completion: ((Result<Void, Error>) -> Void)?
+    private var lastReportTime: CFAbsoluteTime = 0
+    private var didMoveFile: Bool = false
+    weak var sessionToInvalidate: URLSession?
+
+    init(
+        destinationURL: URL,
+        onProgress: @escaping @Sendable (Double) -> Void,
+        completion: @escaping (Result<Void, Error>) -> Void
+    ) {
+        self.destinationURL = destinationURL
+        self.onProgress = onProgress
+        self.completion = completion
+    }
+
+    private func finish(_ result: Result<Void, Error>) {
+        guard let cb = completion else { return }
+        completion = nil
+        sessionToInvalidate?.finishTasksAndInvalidate()
+        cb(result)
+    }
+
+    func urlSession(
+        _ session: URLSession,
+        downloadTask: URLSessionDownloadTask,
+        didWriteData bytesWritten: Int64,
+        totalBytesWritten: Int64,
+        totalBytesExpectedToWrite: Int64
+    ) {
+        guard totalBytesExpectedToWrite > 0 else { return }
+        let now = CFAbsoluteTimeGetCurrent()
+        if now - lastReportTime >= 0.08 {
+            lastReportTime = now
+            let fraction = min(1.0, max(0.0, Double(totalBytesWritten) / Double(totalBytesExpectedToWrite)))
+            onProgress(fraction)
+        }
+    }
+
+    func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask, didFinishDownloadingTo location: URL) {
+        if let httpResp = downloadTask.response as? HTTPURLResponse,
+           !(200...299).contains(httpResp.statusCode) {
+            try? FileManager.default.removeItem(at: location)
+            finish(.failure(NSError(domain: "YouTube", code: httpResp.statusCode, userInfo: [NSLocalizedDescriptionKey: "YouTube отклонил запрос на загрузку потока."])))
+            return
+        }
+
+        do {
+            if FileManager.default.fileExists(atPath: destinationURL.path) {
+                try FileManager.default.removeItem(at: destinationURL)
+            }
+            try FileManager.default.moveItem(at: location, to: destinationURL)
+            didMoveFile = true
+            onProgress(1.0)
+            finish(.success(()))
+        } catch {
+            finish(.failure(error))
+        }
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+        if let error = error {
+            finish(.failure(error))
+        } else if !didMoveFile {
+            finish(.failure(NSError(domain: "YouTube", code: 500, userInfo: [NSLocalizedDescriptionKey: "Файл загрузки не был сохранён."])))
+        }
+    }
+}
+
+// MARK: - Универсальное модальное окно импорта по ссылке (SoundCloud / YouTube)
 struct SoundCloudImportSheet: View {
     @Environment(\.dismiss) private var dismiss
     @EnvironmentObject private var libraryStore: LibraryStore
     @ObservedObject var playerVM = PlayerViewModel.shared
+    @ObservedObject private var themeManager = ThemeManager.shared
     @StateObject private var downloader = SoundCloudDownloader.shared
 
+    var initialYouTubeFormat: YouTubeImportFormat = .audio
+
     @State private var urlText: String = ""
+    @State private var selectedYouTubeFormat: YouTubeImportFormat = .audio
+
+    init(initialYouTubeFormat: YouTubeImportFormat = .audio) {
+        self.initialYouTubeFormat = initialYouTubeFormat
+        _selectedYouTubeFormat = State(initialValue: initialYouTubeFormat)
+    }
+
+    private var detectedPlatform: ImportLinkPlatform? {
+        ImportLinkPlatform.detect(from: urlText)
+    }
+
+    private var activeAccentColor: Color {
+        detectedPlatform?.tintColor ?? themeManager.accentColor
+    }
 
     var body: some View {
         NavigationStack {
@@ -1208,20 +2232,21 @@ struct SoundCloudImportSheet: View {
                     VStack(spacing: 12) {
                         ZStack {
                             Circle()
-                                .fill(Color.orange.opacity(0.15))
+                                .fill(activeAccentColor.opacity(0.15))
                                 .frame(width: 80, height: 80)
 
-                            Image(systemName: "arrow.down.circle.fill")
-                                .font(.system(size: 42))
-                                .foregroundStyle(Color.orange)
+                            Image(systemName: detectedPlatform?.iconName ?? "arrow.down.circle.fill")
+                                .font(.system(size: 40))
+                                .foregroundStyle(activeAccentColor)
                         }
                         .padding(.top, 16)
+                        .animation(.easeInOut(duration: 0.2), value: detectedPlatform == nil)
 
-                        Text("Импорт из SoundCloud")
+                        Text("Импорт по ссылке")
                             .font(.title2)
                             .fontWeight(.bold)
 
-                        Text("Вставьте ссылку на любой трек или альбом из SoundCloud для сохранения в медиатеку в качестве MP3 320 kbps. Для альбома будет автоматически создана папка на диске и отдельный плейлист.")
+                        Text("Вставьте ссылку из SoundCloud (трек или альбом в MP3 320 kbps) или YouTube (можно выбрать Аудио или Видео во вкладку «Видео»).")
                             .font(.subheadline)
                             .foregroundStyle(.secondary)
                             .multilineTextAlignment(.center)
@@ -1229,7 +2254,7 @@ struct SoundCloudImportSheet: View {
                     }
 
                     VStack(alignment: .leading, spacing: 8) {
-                        Text("Ссылка на трек или альбом")
+                        Text("Ссылка на SoundCloud или YouTube")
                             .font(.caption)
                             .fontWeight(.semibold)
                             .foregroundStyle(.secondary)
@@ -1239,15 +2264,16 @@ struct SoundCloudImportSheet: View {
                             Image(systemName: "link")
                                 .foregroundStyle(.secondary)
 
-                            TextField("https://soundcloud.com/...", text: $urlText)
+                            TextField("https://soundcloud.com/... или https://youtu.be/...", text: $urlText)
                                 .textInputAutocapitalization(.never)
                                 .autocorrectionDisabled(true)
                                 .keyboardType(.URL)
                                 .disabled(downloader.isDownloading)
 
-                            if !urlText.isEmpty {
+                            if !urlText.isEmpty && !downloader.isDownloading {
                                 Button {
                                     urlText = ""
+                                    downloader.clearCompletedResult()
                                 } label: {
                                     Image(systemName: "xmark.circle.fill")
                                         .foregroundStyle(.secondary)
@@ -1257,24 +2283,59 @@ struct SoundCloudImportSheet: View {
                             Button {
                                 if let clip = UIPasteboard.general.string {
                                     urlText = clip
+                                    downloader.clearCompletedResult()
                                 }
                             } label: {
                                 Image(systemName: "doc.on.clipboard")
                                     .font(.system(size: 16, weight: .medium))
-                                    .foregroundStyle(Color.orange)
+                                    .foregroundStyle(activeAccentColor)
                             }
+                            .disabled(downloader.isDownloading)
                         }
                         .padding(.horizontal, 14)
                         .padding(.vertical, 12)
                         .background(Color(uiColor: .secondarySystemBackground))
                         .clipShape(RoundedRectangle(cornerRadius: 12))
+
+                        if let platform = detectedPlatform {
+                            HStack(spacing: 6) {
+                                Image(systemName: platform.iconName)
+                                Text(platform == .youtube
+                                     ? (selectedYouTubeFormat == .video ? "YouTube • Видео во вкладку «Видео» (MP4)" : "YouTube • Аудио в медиатеку (M4A)")
+                                     : platform.badgeText)
+                            }
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(platform.tintColor)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 5)
+                            .background(platform.tintColor.opacity(0.14))
+                            .clipShape(Capsule())
+                            .padding(.top, 2)
+
+                            if platform == .youtube {
+                                Picker("Формат загрузки", selection: $selectedYouTubeFormat) {
+                                    ForEach(YouTubeImportFormat.allCases) { fmt in
+                                        Text(fmt.rawValue).tag(fmt)
+                                    }
+                                }
+                                .pickerStyle(.segmented)
+                                .disabled(downloader.isDownloading)
+                                .padding(.top, 6)
+                            }
+                        } else {
+                            Text("Автоопределение: soundcloud.com, on.soundcloud.com, youtube.com, youtu.be")
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                                .padding(.horizontal, 4)
+                                .padding(.top, 2)
+                        }
                     }
                     .padding(.horizontal, 20)
 
                     if downloader.isDownloading {
                         VStack(spacing: 12) {
                             ProgressView(value: downloader.progress, total: 1.0)
-                                .tint(Color.orange)
+                                .tint(activeAccentColor)
 
                             Text(downloader.statusMessage)
                                 .font(.footnote)
@@ -1367,13 +2428,17 @@ struct SoundCloudImportSheet: View {
                                         .foregroundStyle(.secondary)
                                         .lineLimit(1)
                                     HStack(spacing: 6) {
-                                        Text("MP3 320 kbps")
+                                        let isVideo = track.isVideo
+                                        let isYouTubeAudio = !isVideo && track.relativeFilePath.lowercased().hasSuffix(".m4a")
+                                        let badgeText = isVideo ? "MP4 ВИДЕО" : (isYouTubeAudio ? "AAC M4A" : "MP3 320 kbps")
+                                        let badgeColor: Color = (isVideo || isYouTubeAudio) ? .red : .orange
+                                        Text(badgeText)
                                             .font(.caption2)
                                             .fontWeight(.bold)
                                             .padding(.horizontal, 6)
                                             .padding(.vertical, 2)
-                                            .background(Color.orange.opacity(0.2))
-                                            .foregroundStyle(Color.orange)
+                                            .background(badgeColor.opacity(0.2))
+                                            .foregroundStyle(badgeColor)
                                             .clipShape(Capsule())
 
                                         Text(formatTime(track.duration))
@@ -1388,19 +2453,35 @@ struct SoundCloudImportSheet: View {
                             .clipShape(RoundedRectangle(cornerRadius: 12))
 
                             Button {
-                                playerVM.logger.info("[SoundCloud] Нажатие «Слушать сейчас» для '\(track.title)', id=\(track.id)")
-                                playerVM.playTrack(track)
+                                playerVM.logger.info("[Import] Нажатие запуска для '\(track.title)', isVideo=\(track.isVideo), id=\(track.id)")
+                                if track.isVideo {
+                                    let playableVideo = libraryStore.videos.first(where: { $0.id == track.id }) ?? track
+                                    guard playableVideo.resolvedFileURL() != nil else {
+                                        downloader.errorMessage = "Видеофайл ещё не готов. Попробуйте нажать ещё раз."
+                                        return
+                                    }
+                                    playerVM.playTrack(playableVideo, in: libraryStore.videos)
+                                    PlayerSheetState.shared.open()
+                                } else {
+                                    let playableTrack = libraryStore.tracks.first(where: { $0.id == track.id }) ?? track
+                                    guard playableTrack.resolvedFileURL() != nil else {
+                                        downloader.errorMessage = "Файл трека ещё не готов. Попробуйте нажать ещё раз."
+                                        return
+                                    }
+                                    playerVM.playTrack(playableTrack, in: [playableTrack])
+                                }
                                 dismiss()
                             } label: {
+                                let buttonColor: Color = (track.isVideo || track.relativeFilePath.lowercased().hasSuffix(".m4a")) ? .red : .orange
                                 HStack {
                                     Image(systemName: "play.fill")
-                                    Text("Слушать сейчас")
+                                    Text(track.isVideo ? "Смотреть сейчас" : "Слушать сейчас")
                                 }
                                 .font(.headline)
                                 .foregroundStyle(.white)
                                 .frame(maxWidth: .infinity)
                                 .padding(.vertical, 14)
-                                .background(Color.orange)
+                                .background(buttonColor)
                                 .clipShape(Capsule())
                             }
                         }
@@ -1429,13 +2510,13 @@ struct SoundCloudImportSheet: View {
                                 } else {
                                     Image(systemName: "arrow.down.to.line")
                                 }
-                                Text(downloader.isDownloading ? "Загрузка..." : "Скачать (трек или альбом)")
+                                Text(downloader.isDownloading ? "Загрузка..." : downloadButtonTitle)
                             }
                             .font(.headline)
                             .foregroundStyle(.white)
                             .frame(maxWidth: .infinity)
                             .padding(.vertical, 15)
-                            .background(canDownload ? Color.orange : Color.gray.opacity(0.4))
+                            .background(canDownload ? activeAccentColor : Color.gray.opacity(0.4))
                             .clipShape(Capsule())
                         }
                         .disabled(!canDownload || downloader.isDownloading)
@@ -1445,7 +2526,7 @@ struct SoundCloudImportSheet: View {
                     Spacer(minLength: 30)
                 }
             }
-            .navigationTitle("SoundCloud")
+            .navigationTitle("Импорт по ссылке")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
@@ -1455,24 +2536,49 @@ struct SoundCloudImportSheet: View {
                 }
             }
             .onAppear {
-                downloader.reset()
-                if let clip = UIPasteboard.general.string, clip.contains("soundcloud.com") {
-                    urlText = clip
+                if !downloader.isDownloading {
+                    downloader.errorMessage = nil
+                    if urlText.isEmpty,
+                       downloader.lastImportedTrack == nil,
+                       downloader.lastImportedPlaylist == nil,
+                       let clip = UIPasteboard.general.string,
+                       ImportLinkPlatform.detect(from: clip) != nil {
+                        urlText = clip
+                    }
+                }
+            }
+            .onChange(of: urlText) { _ in
+                if !downloader.isDownloading {
+                    downloader.clearCompletedResult()
                 }
             }
         }
     }
 
+    private var downloadButtonTitle: String {
+        switch detectedPlatform {
+        case .youtube:
+            return selectedYouTubeFormat == .video ? "Скачать видео с YouTube" : "Скачать аудио с YouTube"
+        case .soundcloud:
+            return "Скачать с SoundCloud"
+        case nil:
+            return "Скачать (SoundCloud / YouTube)"
+        }
+    }
+
     private var canDownload: Bool {
-        let clean = urlText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        return clean.contains("soundcloud.com")
+        detectedPlatform != nil
     }
 
     private func startDownload() {
         guard canDownload else { return }
         Task {
             do {
-                _ = try await downloader.importTrackOrAlbum(from: urlText, libraryStore: libraryStore)
+                _ = try await downloader.importTrackOrAlbum(
+                    from: urlText,
+                    youTubeFormat: selectedYouTubeFormat,
+                    libraryStore: libraryStore
+                )
             } catch {
                 downloader.errorMessage = error.localizedDescription
                 downloader.isDownloading = false

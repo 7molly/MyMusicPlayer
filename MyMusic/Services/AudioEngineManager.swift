@@ -13,11 +13,17 @@ final class AudioEngineManager: NSObject, ObservableObject {
 
     private let logger = Logger(subsystem: Bundle.main.bundleIdentifier ?? "com.timuraliev.mymusic", category: "AudioEngine")
 
-    // MARK: - Аудио узлы (Audio Nodes)
+    // MARK: - Аудио узлы (Audio Nodes: двухканальный кроссфейд-микшер + EQ + Pitch)
     private let engine = AVAudioEngine()
-    private let playerNode = AVAudioPlayerNode()
+    private let playerNodeA = AVAudioPlayerNode()
+    private let playerNodeB = AVAudioPlayerNode()
+    private let crossfadeMixerNode = AVAudioMixerNode()
     let equalizerNode = AVAudioUnitEQ(numberOfBands: 10)
     let timePitchNode = AVAudioUnitTimePitch()
+
+    private var activeSlot: Int = 0
+    private var playerNode: AVAudioPlayerNode { activeSlot == 0 ? playerNodeA : playerNodeB }
+    private var outgoingPlayerNode: AVAudioPlayerNode { activeSlot == 0 ? playerNodeB : playerNodeA }
 
     // MARK: - Состояние воспроизведения
     @Published var isPlaying: Bool = false
@@ -27,6 +33,20 @@ final class AudioEngineManager: NSObject, ObservableObject {
         didSet {
             engine.mainMixerNode.outputVolume = volume
         }
+    }
+
+    /// Длительность плавного перехода между треками (Crossfade) в секундах: 0 = выключен, 1...12 с
+    @Published var crossfadeDuration: Double = 0.0 {
+        didSet {
+            UserDefaults.standard.set(crossfadeDuration, forKey: "Audio_CrossfadeDuration")
+            if isPlaying {
+                rescheduleCrossfadeTimer()
+            }
+        }
+    }
+
+    var isCrossfadeEnabled: Bool {
+        crossfadeDuration >= 0.45
     }
 
     // MARK: - Эквалайзер и строй A4
@@ -51,6 +71,9 @@ final class AudioEngineManager: NSObject, ObservableObject {
         didSet {
             applyPlaybackRate()
             scheduleSaveSpeedAndPitch()
+            if isPlaying {
+                rescheduleCrossfadeTimer()
+            }
         }
     }
 
@@ -81,7 +104,10 @@ final class AudioEngineManager: NSObject, ObservableObject {
 
     // MARK: - Внутренние свойства
     private(set) var currentAudioFile: AVAudioFile?
-    private var currentFormat: AVAudioFormat?
+    private var outgoingAudioFile: AVAudioFile?
+    private var slotFormatA: AVAudioFormat?
+    private var slotFormatB: AVAudioFormat?
+    private var mixerFormat: AVAudioFormat?
     private var currentFileLength: AVAudioFramePosition = 0
     private var currentSampleRate: Double = 44100.0
 
@@ -94,11 +120,16 @@ final class AudioEngineManager: NSObject, ObservableObject {
     private var currentPlaybackToken: UUID = UUID()
     private var wasPlayingBeforeInterruption = false
     private var hasTriggeredNearEnd = false
+    private var hasTriggeredCrossfade = false
+    private var crossfadeRampTimer: Timer?
+    private var crossfadeScheduleTimer: Timer?
 
     /// Коллбэк окончания трека для автоперехода к следующему
     var onPlaybackEnded: (() -> Void)?
     /// Коллбэк приближения к окончанию (за 4 секунды) для предварительной подгрузки следующего трека
     var onNearEnd: (() -> Void)?
+    /// Коллбэк старта плавного перехода (Crossfade) к следующему треку
+    var onCrossfadeNeeded: ((TimeInterval) -> Void)?
 
     // MARK: - Инициализация
     private override init() {
@@ -111,6 +142,8 @@ final class AudioEngineManager: NSObject, ObservableObject {
 
     deinit {
         displayLink?.invalidate()
+        crossfadeRampTimer?.invalidate()
+        crossfadeScheduleTimer?.invalidate()
         NotificationCenter.default.removeObserver(self)
     }
 
@@ -161,7 +194,9 @@ final class AudioEngineManager: NSObject, ObservableObject {
 
     // MARK: - Настройка цепочки AVAudioEngine
     private func setupAudioEngine() {
-        engine.attach(playerNode)
+        engine.attach(playerNodeA)
+        engine.attach(playerNodeB)
+        engine.attach(crossfadeMixerNode)
         engine.attach(equalizerNode)
         engine.attach(timePitchNode)
 
@@ -180,22 +215,46 @@ final class AudioEngineManager: NSObject, ObservableObject {
         timePitchNode.overlap = 32.0
         updateTimePitchState()
 
-        // Начальное подключение со стандартным форматом
+        // Начальное подключение со стандартным стерео-форматом
         if let standardFormat = AVAudioFormat(standardFormatWithSampleRate: 44100.0, channels: 2) {
             connectNodes(with: standardFormat)
         }
     }
 
     private func connectNodes(with format: AVAudioFormat) {
-        engine.disconnectNodeOutput(playerNode)
+        engine.disconnectNodeOutput(playerNodeA)
+        engine.disconnectNodeOutput(playerNodeB)
+        engine.disconnectNodeOutput(crossfadeMixerNode)
         engine.disconnectNodeOutput(equalizerNode)
         engine.disconnectNodeOutput(timePitchNode)
 
-        engine.connect(playerNode, to: equalizerNode, format: format)
+        let fmtA = slotFormatA ?? format
+        let fmtB = slotFormatB ?? format
+
+        engine.connect(playerNodeA, to: crossfadeMixerNode, fromBus: 0, toBus: 0, format: fmtA)
+        engine.connect(playerNodeB, to: crossfadeMixerNode, fromBus: 0, toBus: 1, format: fmtB)
+        engine.connect(crossfadeMixerNode, to: equalizerNode, format: format)
         engine.connect(equalizerNode, to: timePitchNode, format: format)
         engine.connect(timePitchNode, to: engine.mainMixerNode, format: nil)
 
-        currentFormat = format
+        slotFormatA = fmtA
+        slotFormatB = fmtB
+        mixerFormat = format
+    }
+
+    private func connectSlot(_ slot: Int, format: AVAudioFormat) {
+        let node = (slot == 0) ? playerNodeA : playerNodeB
+        let existing = (slot == 0) ? slotFormatA : slotFormatB
+        if existing?.sampleRate == format.sampleRate && existing?.channelCount == format.channelCount {
+            return
+        }
+        engine.disconnectNodeOutput(node)
+        engine.connect(node, to: crossfadeMixerNode, fromBus: 0, toBus: slot, format: format)
+        if slot == 0 {
+            slotFormatA = format
+        } else {
+            slotFormatB = format
+        }
     }
 
     // MARK: - Уведомления системы (Interruption / Route Change / Configuration Change)
@@ -323,8 +382,16 @@ final class AudioEngineManager: NSObject, ObservableObject {
             let wasPlaying = self.isPlaying
             let savedPosition = self.currentTime
 
-            // Переподключаем узлы под актуальный формат оборудования/файла
-            if let format = self.currentAudioFile?.processingFormat ?? self.currentFormat {
+            self.cancelCrossfade(stopOutgoing: true)
+
+            if let activeFmt = self.currentAudioFile?.processingFormat {
+                if self.activeSlot == 0 {
+                    self.slotFormatA = activeFmt
+                } else {
+                    self.slotFormatB = activeFmt
+                }
+            }
+            if let format = self.mixerFormat ?? AVAudioFormat(standardFormatWithSampleRate: 44100.0, channels: 2) {
                 self.connectNodes(with: format)
             }
 
@@ -333,9 +400,11 @@ final class AudioEngineManager: NSObject, ObservableObject {
                     try self.ensureEngineRunning()
                     if let file = self.currentAudioFile {
                         self.scheduleSegmentInternal(from: savedPosition, file: file, generation: self.currentGeneration)
+                        self.playerNode.volume = 1.0
                         self.playerNode.play()
                         self.isPlaying = true
                         self.startTimer()
+                        self.rescheduleCrossfadeTimer()
                         self.logger.info("Успешно восстановлено воспроизведение после ConfigurationChange с позиции \(savedPosition)с")
                     }
                 } catch {
@@ -348,54 +417,42 @@ final class AudioEngineManager: NSObject, ObservableObject {
     // MARK: - Воспроизведение и потоковое чтение (Streaming)
     /// Подготовка аудиофайла к воспроизведению (загрузка, настройка узлов, планирование сегмента)
     func prepare(url: URL, startPosition: TimeInterval = 0.0) throws {
-        // 1. Инкрементируем поколение, чтобы инвалидировать любые устаревшие completion-обработчики
         currentGeneration += 1
         let gen = currentGeneration
         logger.info("[AudioEngine.prepare] Старт подготовки gen=\(gen), file=\(url.lastPathComponent), path=\(url.path), pos=\(startPosition)s")
 
-        // 2. Останавливаем playerNode перед сменой трека и планированием нового буфера
+        cancelCrossfade(stopOutgoing: true)
+        crossfadeScheduleTimer?.invalidate()
+        crossfadeScheduleTimer = nil
+
         if playerNode.isPlaying {
             playerNode.stop()
         }
         playerNode.reset()
+        playerNode.volume = 1.0
         stopTimer()
 
-        // Сбрасываем старый файл перед открытием нового, освобождая дескриптор и файловый замок
         self.currentAudioFile = nil
-
-        // 3. Активируем аудиосессию
         try activateAudioSession()
 
-        // 4. Открываем аудиофайл
         let audioFile = try AVAudioFile(forReading: url)
         self.currentAudioFile = audioFile
         self.currentFileLength = audioFile.length
         self.currentSampleRate = audioFile.processingFormat.sampleRate
         self.duration = Double(audioFile.length) / audioFile.processingFormat.sampleRate
         self.hasTriggeredNearEnd = false
+        self.hasTriggeredCrossfade = false
 
         let clampedPosition = max(0.0, min(startPosition, self.duration))
         self.seekTimeOffset = clampedPosition
         self.currentTime = clampedPosition
 
-        // Обновляем выделенный ObservableObject прогресса
         PlaybackProgress.shared.duration = self.duration
         PlaybackProgress.shared.currentTime = clampedPosition
 
-        // Переподключаем узлы, если формат отличается
-        let needsReconnect = currentFormat?.sampleRate != audioFile.processingFormat.sampleRate ||
-                             currentFormat?.channelCount != audioFile.processingFormat.channelCount
-
-        if needsReconnect {
-            if engine.isRunning {
-                engine.stop()
-            }
-            connectNodes(with: audioFile.processingFormat)
-        }
-
+        connectSlot(activeSlot, format: audioFile.processingFormat)
         try ensureEngineRunning()
 
-        // 5. Планируем сегмент на узле playerNode с привязкой к gen
         scheduleSegmentInternal(from: clampedPosition, file: audioFile, generation: gen)
 
         self.isPlaying = false
@@ -406,6 +463,142 @@ final class AudioEngineManager: NSObject, ObservableObject {
     func loadAndPlay(url: URL, startPosition: TimeInterval = 0.0) throws {
         try prepare(url: url, startPosition: startPosition)
         play()
+    }
+
+    /// Плавный переход (Crossfade) на следующий трек без остановки аудиодвижка
+    func crossfadeTo(url: URL, fadeDuration: TimeInterval) throws {
+        let safeFade = max(0.25, min(fadeDuration, 12.0))
+        guard engine.isRunning, currentAudioFile != nil else {
+            try loadAndPlay(url: url, startPosition: 0.0)
+            return
+        }
+
+        // Если уже идёт прошлый кроссфейд — быстро завершаем старый уходящий узел
+        cancelCrossfade(stopOutgoing: true)
+        crossfadeScheduleTimer?.invalidate()
+        crossfadeScheduleTimer = nil
+
+        currentGeneration += 1
+        let gen = currentGeneration
+
+        try activateAudioSession()
+        let nextFile = try AVAudioFile(forReading: url)
+
+        // Переключаем активный слот: прошлый активный теперь плавно затухает в outgoingPlayerNode
+        self.outgoingAudioFile = self.currentAudioFile
+        self.activeSlot = (self.activeSlot == 0) ? 1 : 0
+
+        let incoming = self.playerNode
+        let outgoing = self.outgoingPlayerNode
+
+        if incoming.isPlaying {
+            incoming.stop()
+        }
+        incoming.reset()
+        connectSlot(activeSlot, format: nextFile.processingFormat)
+
+        self.currentAudioFile = nextFile
+        self.currentFileLength = nextFile.length
+        self.currentSampleRate = nextFile.processingFormat.sampleRate
+        self.duration = Double(nextFile.length) / nextFile.processingFormat.sampleRate
+        self.seekTimeOffset = 0.0
+        self.currentTime = 0.0
+        self.hasTriggeredNearEnd = false
+        self.hasTriggeredCrossfade = false
+
+        PlaybackProgress.shared.duration = self.duration
+        PlaybackProgress.shared.currentTime = 0.0
+
+        incoming.volume = 0.0
+        outgoing.volume = 1.0
+
+        try ensureEngineRunning()
+        scheduleSegmentInternal(from: 0.0, file: nextFile, generation: gen)
+        incoming.play()
+
+        self.isPlaying = true
+        self.wasPlayingBeforeInterruption = false
+        NowPlayingManager.shared.setPlaybackState(.playing)
+        startTimer()
+        rescheduleCrossfadeTimer()
+
+        let startTime = CACurrentMediaTime()
+        let actualFade = min(safeFade, max(0.3, self.duration * 0.45))
+
+        crossfadeRampTimer = Timer.scheduledTimer(withTimeInterval: 1.0 / 30.0, repeats: true) { [weak self] timer in
+            guard let self = self else {
+                timer.invalidate()
+                return
+            }
+            let elapsed = CACurrentMediaTime() - startTime
+            let progress = min(1.0, max(0.0, elapsed / actualFade))
+
+            // Кривая постоянной громкости (Equal-Power Crossfade)
+            let outGain = cos(Float(progress) * (.pi * 0.5))
+            let inGain = sin(Float(progress) * (.pi * 0.5))
+
+            outgoing.volume = outGain
+            incoming.volume = inGain
+
+            if progress >= 1.0 {
+                timer.invalidate()
+                self.crossfadeRampTimer = nil
+                outgoing.stop()
+                outgoing.reset()
+                outgoing.volume = 1.0
+                incoming.volume = 1.0
+                self.outgoingAudioFile = nil
+            }
+        }
+        if let timer = crossfadeRampTimer {
+            RunLoop.main.add(timer, forMode: .common)
+        }
+        logger.info("[AudioEngine.crossfadeTo] Запущен плавный переход \(actualFade)s на \(url.lastPathComponent), gen=\(gen)")
+    }
+
+    private func cancelCrossfade(stopOutgoing: Bool) {
+        crossfadeRampTimer?.invalidate()
+        crossfadeRampTimer = nil
+        if stopOutgoing {
+            if outgoingPlayerNode.isPlaying {
+                outgoingPlayerNode.stop()
+            }
+            outgoingPlayerNode.reset()
+            outgoingPlayerNode.volume = 1.0
+            outgoingAudioFile = nil
+        }
+        playerNode.volume = 1.0
+    }
+
+    private func rescheduleCrossfadeTimer() {
+        crossfadeScheduleTimer?.invalidate()
+        crossfadeScheduleTimer = nil
+
+        guard isPlaying, isCrossfadeEnabled, !hasTriggeredCrossfade else { return }
+        let effectiveFade = effectiveCrossfadeDuration(for: duration)
+        guard effectiveFade >= 0.45, duration > effectiveFade + 1.5 else { return }
+
+        let triggerAtTrackTime = duration - effectiveFade
+        let remainingUntilTrigger = max(0.05, (triggerAtTrackTime - currentTime) / Double(max(0.5, playbackRate)))
+
+        crossfadeScheduleTimer = Timer.scheduledTimer(withTimeInterval: remainingUntilTrigger, repeats: false) { [weak self] _ in
+            self?.triggerCrossfadeIfNeeded()
+        }
+    }
+
+    private func effectiveCrossfadeDuration(for trackDuration: TimeInterval) -> TimeInterval {
+        guard isCrossfadeEnabled else { return 0.0 }
+        return min(crossfadeDuration, max(0.0, (trackDuration - 2.0) * 0.45))
+    }
+
+    private func triggerCrossfadeIfNeeded() {
+        guard isPlaying, isCrossfadeEnabled, !hasTriggeredCrossfade else { return }
+        let fade = effectiveCrossfadeDuration(for: duration)
+        guard fade >= 0.45 else { return }
+        hasTriggeredCrossfade = true
+        crossfadeScheduleTimer?.invalidate()
+        crossfadeScheduleTimer = nil
+        onCrossfadeNeeded?(fade)
     }
 
     func play() {
@@ -426,6 +619,7 @@ final class AudioEngineManager: NSObject, ObservableObject {
             return
         }
 
+        playerNode.volume = 1.0
         if !playerNode.isPlaying {
             playerNode.play()
         }
@@ -434,6 +628,7 @@ final class AudioEngineManager: NSObject, ObservableObject {
         wasPlayingBeforeInterruption = false
         NowPlayingManager.shared.setPlaybackState(.playing)
         startTimer()
+        rescheduleCrossfadeTimer()
         logger.info("[AudioEngine.play] Воспроизведение запущено gen=\(self.currentGeneration)")
     }
 
@@ -443,6 +638,9 @@ final class AudioEngineManager: NSObject, ObservableObject {
 
     private func pauseInternal() {
         wasPlayingBeforeInterruption = false
+        cancelCrossfade(stopOutgoing: true)
+        crossfadeScheduleTimer?.invalidate()
+        crossfadeScheduleTimer = nil
         if playerNode.isPlaying {
             playerNode.pause()
         }
@@ -464,6 +662,10 @@ final class AudioEngineManager: NSObject, ObservableObject {
         currentGeneration += 1
         wasPlayingBeforeInterruption = false
         hasTriggeredNearEnd = false
+        hasTriggeredCrossfade = false
+        cancelCrossfade(stopOutgoing: true)
+        crossfadeScheduleTimer?.invalidate()
+        crossfadeScheduleTimer = nil
         if playerNode.isPlaying {
             playerNode.stop()
         } else {
@@ -489,6 +691,9 @@ final class AudioEngineManager: NSObject, ObservableObject {
         currentGeneration += 1
         let gen = currentGeneration
 
+        cancelCrossfade(stopOutgoing: true)
+        hasTriggeredCrossfade = false
+
         let clampedTime = max(0.0, min(time, duration))
         seekTimeOffset = clampedTime
         currentTime = clampedTime
@@ -502,6 +707,7 @@ final class AudioEngineManager: NSObject, ObservableObject {
         if wasPlaying && engine.isRunning {
             playerNode.play()
             startTimer()
+            rescheduleCrossfadeTimer()
         }
         logger.info("[AudioEngine.seek] Перемотка на \(clampedTime)s gen=\(gen), wasPlaying=\(wasPlaying)")
     }
@@ -510,6 +716,9 @@ final class AudioEngineManager: NSObject, ObservableObject {
     func seekToEndAndFinish() {
         currentGeneration += 1
         let gen = currentGeneration
+        cancelCrossfade(stopOutgoing: true)
+        crossfadeScheduleTimer?.invalidate()
+        crossfadeScheduleTimer = nil
         playerNode.stop()
         seekTimeOffset = 0.0
         currentTime = 0.0
@@ -573,9 +782,12 @@ final class AudioEngineManager: NSObject, ObservableObject {
         logger.info("[AudioEngine.handlePlaybackEnded] Сигнал окончания трека gen=\(generation)")
         isPlaying = false
         stopTimer()
+        crossfadeScheduleTimer?.invalidate()
+        crossfadeScheduleTimer = nil
         seekTimeOffset = 0.0
         currentTime = 0.0
         hasTriggeredNearEnd = false
+        hasTriggeredCrossfade = false
         PlaybackProgress.shared.currentTime = 0.0
         onPlaybackEnded?()
     }
@@ -611,10 +823,19 @@ final class AudioEngineManager: NSObject, ObservableObject {
                 PlaybackProgress.shared.currentTime = calculated
             }
 
-            // Предварительная загрузка следующего трека за 4 секунды до конца
-            if duration > 4.0 && (duration - calculated) <= 4.0 && !hasTriggeredNearEnd {
+            // Предварительная загрузка следующего трека за 4 секунды до конца (или раньше под кроссфейд)
+            let preloadLead = max(4.0, crossfadeDuration + 2.0)
+            if duration > preloadLead && (duration - calculated) <= preloadLead && !hasTriggeredNearEnd {
                 hasTriggeredNearEnd = true
                 onNearEnd?()
+            }
+
+            // Старт плавного перехода треков в foreground
+            if isCrossfadeEnabled && !hasTriggeredCrossfade {
+                let effectiveFade = effectiveCrossfadeDuration(for: duration)
+                if effectiveFade >= 0.45 && (duration - calculated) <= effectiveFade {
+                    triggerCrossfadeIfNeeded()
+                }
             }
         }
     }
@@ -744,6 +965,13 @@ final class AudioEngineManager: NSObject, ObservableObject {
             pitchShift = 0.0
         }
         applyPitchShift()
+
+        if UserDefaults.standard.object(forKey: "Audio_CrossfadeDuration") != nil {
+            let savedFade = UserDefaults.standard.double(forKey: "Audio_CrossfadeDuration")
+            crossfadeDuration = (savedFade >= 0.0 && savedFade <= 12.0) ? savedFade : 0.0
+        } else {
+            crossfadeDuration = 0.0
+        }
     }
 }
 

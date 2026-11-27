@@ -98,7 +98,7 @@ struct LibraryView: View {
                         }
 
                         Button(action: { showSoundCloudSheet = true }) {
-                            Label("Импорт из SoundCloud (MP3 320)", systemImage: "arrow.down.circle")
+                            Label("Импорт по ссылке (SoundCloud / YouTube)", systemImage: "arrow.down.circle")
                         }
 
                         Divider()
@@ -183,7 +183,7 @@ struct LibraryView: View {
 
                                 Image(systemName: "magnifyingglass")
                                     .font(.system(size: 14, weight: .semibold))
-                                    .foregroundStyle(.white)
+                                    .foregroundStyle(.primary)
                             }
                         }
                         .buttonStyle(.plain)
@@ -501,7 +501,7 @@ struct LibraryView: View {
                 Button(action: { showSoundCloudSheet = true }) {
                     HStack {
                         Image(systemName: "arrow.down.circle")
-                        Text("Импорт из SoundCloud (MP3 320)")
+                        Text("Импорт по ссылке (SC / YT)")
                     }
                     .font(.subheadline.weight(.semibold))
                     .foregroundStyle(Color.orange)
@@ -796,10 +796,13 @@ struct PlaylistDetailView: View {
     let playlist: Playlist
     @EnvironmentObject private var libraryStore: LibraryStore
     @ObservedObject var playerVM = PlayerViewModel.shared
+    @ObservedObject private var themeManager = ThemeManager.shared
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.colorScheme) private var colorScheme
 
     @State private var showEditSheet: Bool = false
     @State private var showDeleteAlert: Bool = false
+    @State private var showReorderSheet: Bool = false
 
     var currentPlaylist: Playlist {
         libraryStore.playlists.first(where: { $0.id == playlist.id }) ?? playlist
@@ -810,93 +813,86 @@ struct PlaylistDetailView: View {
     }
 
     var body: some View {
-        List {
-            // Шапка плейлиста в стиле Apple Music
-            Section {
-                VStack(spacing: 16) {
-                    ArtworkView(
-                        data: currentPlaylist.resolvedArtwork(in: libraryStore),
-                        cornerRadius: 12,
-                        targetPixelSize: 1000,
-                        placeholderBackground: Color(white: 0.15),
-                        placeholderSymbolColor: .white.opacity(0.7),
-                        placeholderSymbol: "music.note.list"
-                    )
-                    .frame(width: 200, height: 200)
-                    .shadow(color: .black.opacity(0.25), radius: 14, x: 0, y: 7)
-                    .padding(.top, 12)
+        let screenW = PlayerLayoutCalculator.standard.screenW
+        let topInset = PlayerLayoutCalculator.standard.topInset
+        let artworkData = currentPlaylist.resolvedArtwork(in: libraryStore)
+        let hasVisualCover = (artworkData?.isEmpty == false)
+        let heroHeight = max(screenW * 1.12, 420)
 
-                    VStack(spacing: 6) {
-                        HStack(spacing: 6) {
-                            if currentPlaylist.isPinned {
-                                Image(systemName: "pin.fill")
-                                    .font(.system(size: 15, weight: .bold))
-                                    .foregroundStyle(Color.accentColor)
-                            }
-                            Text(currentPlaylist.title)
-                                .font(.title2)
-                                .fontWeight(.bold)
-                                .multilineTextAlignment(.center)
-                        }
-
-                        if !currentPlaylist.playlistDescription.isEmpty {
-                            Text(currentPlaylist.playlistDescription)
-                                .font(.subheadline)
-                                .foregroundStyle(.secondary)
-                                .multilineTextAlignment(.center)
-                        }
-
-                        Text("\(tracks.count) песен • \(formatTotalDuration(currentPlaylist.totalDuration(in: libraryStore)))")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
+        ScrollView {
+            VStack(spacing: 16) {
+                if hasVisualCover {
+                    StretchyArtworkHeader(
+                        artworkData: artworkData,
+                        scrollCoordinateSpace: "playlistScroll",
+                        screenWidth: screenW,
+                        heroHeight: heroHeight
+                    ) {
+                        playlistMetadataHeader
                     }
+                } else {
+                    VStack(spacing: 14) {
+                        ArtworkView(
+                            data: nil,
+                            cornerRadius: 16,
+                            targetPixelSize: 600,
+                            placeholderBackground: Color(white: 0.15),
+                            placeholderSymbolColor: .white.opacity(0.7),
+                            placeholderSymbol: "music.note.list"
+                        )
+                        .frame(width: 190, height: 190)
+                        .shadow(color: .black.opacity(0.25), radius: 14, x: 0, y: 8)
 
-                    // Кнопки Воспроизвести и Перемешать
-                    if !tracks.isEmpty {
-                        HStack(spacing: 14) {
-                            Button {
-                                playerVM.logger.info("[LibraryView] Детали плейлиста «Слушать» '\(currentPlaylist.title)'")
-                                playerVM.playPlaylist(currentPlaylist, in: libraryStore, shuffle: false)
-                            } label: {
-                                HStack(spacing: 8) {
-                                    Image(systemName: "play.fill")
-                                    Text("Слушать")
-                                }
-                                .font(.headline)
-                                .frame(maxWidth: .infinity)
-                                .padding(.vertical, 12)
-                                .background(Color.accentColor.opacity(0.12))
-                                .foregroundStyle(Color.accentColor)
-                                .clipShape(RoundedRectangle(cornerRadius: 10))
-                            }
-
-                            Button {
-                                playerVM.logger.info("[LibraryView] Детали плейлиста «Перемешать» '\(currentPlaylist.title)'")
-                                playerVM.playPlaylist(currentPlaylist, in: libraryStore, shuffle: true)
-                            } label: {
-                                HStack(spacing: 8) {
-                                    Image(systemName: "shuffle")
-                                    Text("Перемешать")
-                                }
-                                .font(.headline)
-                                .frame(maxWidth: .infinity)
-                                .padding(.vertical, 12)
-                                .background(Color.accentColor.opacity(0.12))
-                                .foregroundStyle(Color.accentColor)
-                                .clipShape(RoundedRectangle(cornerRadius: 10))
-                            }
-                        }
-                        .padding(.top, 6)
+                        playlistMetadataHeader
+                            .padding(.horizontal, 16)
                     }
+                    .padding(.top, topInset + 58)
                 }
-                .frame(maxWidth: .infinity)
-                .listRowBackground(Color.clear)
-                .listRowSeparator(.hidden)
-            }
 
-            // Список треков
-            if tracks.isEmpty {
-                Section {
+                // Кнопки «Слушать» и «Перемешать»
+                if !tracks.isEmpty {
+                    HStack(spacing: 16) {
+                        Button {
+                            playerVM.logger.info("[LibraryView] Детали плейлиста «Слушать» '\(currentPlaylist.title)'")
+                            playerVM.playPlaylist(currentPlaylist, in: libraryStore, shuffle: false)
+                        } label: {
+                            HStack(spacing: 8) {
+                                Image(systemName: "play.fill")
+                                Text("Слушать")
+                            }
+                            .font(.headline)
+                            .foregroundStyle(themeManager.contrastForegroundColor)
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 12)
+                            .background(themeManager.accentColor)
+                            .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                        }
+
+                        Button {
+                            playerVM.logger.info("[LibraryView] Детали плейлиста «Перемешать» '\(currentPlaylist.title)'")
+                            playerVM.playPlaylist(currentPlaylist, in: libraryStore, shuffle: true)
+                        } label: {
+                            HStack(spacing: 8) {
+                                Image(systemName: "shuffle")
+                                Text("Перемешать")
+                            }
+                            .font(.headline)
+                            .foregroundStyle(.primary)
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 12)
+                            .background(Color(uiColor: .secondarySystemFill))
+                            .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                        }
+                    }
+                    .padding(.horizontal)
+                    .padding(.bottom, 4)
+                }
+
+                Divider()
+                    .padding(.horizontal)
+
+                // Список треков
+                if tracks.isEmpty {
                     VStack(spacing: 8) {
                         Text("В плейлисте пока нет треков")
                             .font(.subheadline)
@@ -907,47 +903,49 @@ struct PlaylistDetailView: View {
                             .multilineTextAlignment(.center)
                     }
                     .frame(maxWidth: .infinity)
-                    .padding(.vertical, 24)
-                    .listRowBackground(Color.clear)
-                }
-            } else {
-                Section {
-                    ForEach(Array(tracks.enumerated()), id: \.element.id) { index, track in
-                        TrackRowView(
-                            track: track,
-                            showTrackNumber: true,
-                            trackIndex: index + 1,
-                            isCurrentTrack: playerVM.currentTrack?.id == track.id,
-                            isPlaying: playerVM.isPlaying,
-                            onPlay: {
-                                if playerVM.currentTrack?.id == track.id {
-                                    if playerVM.isPlaying {
-                                        playerVM.pause()
+                    .padding(.horizontal, 24)
+                    .padding(.vertical, 32)
+                } else {
+                    LazyVStack(spacing: 12) {
+                        ForEach(Array(tracks.enumerated()), id: \.element.id) { index, track in
+                            TrackRowView(
+                                track: track,
+                                showTrackNumber: true,
+                                trackIndex: index + 1,
+                                isCurrentTrack: playerVM.currentTrack?.id == track.id,
+                                isPlaying: playerVM.isPlaying,
+                                onPlay: {
+                                    if playerVM.currentTrack?.id == track.id {
+                                        if playerVM.isPlaying {
+                                            playerVM.pause()
+                                        } else {
+                                            playerVM.play()
+                                        }
                                     } else {
-                                        playerVM.play()
+                                        playerVM.playTrack(track, in: tracks)
                                     }
-                                } else {
-                                    playerVM.playTrack(track, in: tracks)
+                                },
+                                onAddToQueue: {
+                                    playerVM.addToQueue(track)
+                                },
+                                onDelete: {
+                                    libraryStore.removeTrack(id: track.id, from: currentPlaylist)
                                 }
-                            },
-                            onDelete: {
-                                libraryStore.removeTrack(id: track.id, from: currentPlaylist)
+                            )
+                            .padding(.horizontal)
+
+                            if index < tracks.count - 1 {
+                                Divider()
+                                    .padding(.leading, 50)
                             }
-                        )
-                    }
-                    .onDelete { indexSet in
-                        for idx in indexSet {
-                            let track = tracks[idx]
-                            libraryStore.removeTrack(id: track.id, from: currentPlaylist)
                         }
                     }
-                    .onMove { source, dest in
-                        libraryStore.moveTracks(in: currentPlaylist, from: source, to: dest)
-                    }
+                    .padding(.bottom, 20)
                 }
             }
         }
-        .listStyle(.insetGrouped)
+        .coordinateSpace(name: "playlistScroll")
+        .ignoresSafeArea(edges: .top)
         .safeAreaInset(edge: .bottom) {
             Color.clear.frame(height: playerVM.currentTrack != nil ? 144 : 76)
         }
@@ -970,6 +968,14 @@ struct PlaylistDetailView: View {
                         Label("Изменить плейлист", systemImage: "pencil")
                     }
 
+                    if !tracks.isEmpty {
+                        Button {
+                            showReorderSheet = true
+                        } label: {
+                            Label("Изменить порядок треков", systemImage: "arrow.up.arrow.down")
+                        }
+                    }
+
                     Divider()
 
                     Button(role: .destructive) {
@@ -979,7 +985,8 @@ struct PlaylistDetailView: View {
                     }
                 } label: {
                     Image(systemName: "ellipsis.circle")
-                        .font(.system(size: 18))
+                        .font(.system(size: 20))
+                        .foregroundStyle(themeManager.accentColor)
                 }
             }
         }
@@ -996,6 +1003,43 @@ struct PlaylistDetailView: View {
             EditPlaylistSheet(playlist: currentPlaylist)
                 .environmentObject(libraryStore)
         }
+        .sheet(isPresented: $showReorderSheet) {
+            PlaylistReorderSheet(playlist: currentPlaylist)
+                .environmentObject(libraryStore)
+        }
+    }
+
+    private var playlistMetadataHeader: some View {
+        VStack(spacing: 6) {
+            HStack(spacing: 6) {
+                if currentPlaylist.isPinned {
+                    Image(systemName: "pin.fill")
+                        .font(.system(size: 15, weight: .bold))
+                        .foregroundStyle(themeManager.accentColor)
+                }
+                Text(currentPlaylist.title)
+                    .font(.title2)
+                    .fontWeight(.bold)
+                    .multilineTextAlignment(.center)
+                    .lineLimit(2)
+                    .minimumScaleFactor(0.85)
+                    .foregroundStyle(.primary)
+                    .shadow(color: colorScheme == .dark ? Color.black.opacity(0.35) : .clear, radius: 8, x: 0, y: 2)
+            }
+
+            if !currentPlaylist.playlistDescription.isEmpty {
+                Text(currentPlaylist.playlistDescription)
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+                    .multilineTextAlignment(.center)
+                    .lineLimit(2)
+            }
+
+            Text("\(tracks.count) песен • \(formatTotalDuration(currentPlaylist.totalDuration(in: libraryStore)))")
+                .font(.footnote)
+                .foregroundStyle(.secondary)
+                .padding(.top, 2)
+        }
     }
 
     private func formatTotalDuration(_ duration: TimeInterval) -> String {
@@ -1006,6 +1050,60 @@ struct PlaylistDetailView: View {
             let hours = mins / 60
             let remMins = mins % 60
             return "\(hours) ч. \(remMins) мин."
+        }
+    }
+}
+
+/// Экран изменения порядка и удаления треков в плейлисте
+private struct PlaylistReorderSheet: View {
+    let playlist: Playlist
+    @Environment(\.dismiss) private var dismiss
+    @EnvironmentObject private var libraryStore: LibraryStore
+
+    private var currentPlaylist: Playlist {
+        libraryStore.playlists.first(where: { $0.id == playlist.id }) ?? playlist
+    }
+
+    private var tracks: [Track] {
+        currentPlaylist.resolvedTracks(in: libraryStore)
+    }
+
+    var body: some View {
+        NavigationStack {
+            List {
+                ForEach(tracks) { track in
+                    HStack(spacing: 12) {
+                        ArtworkView(data: track.resolvedArtworkData(), cornerRadius: 6)
+                            .frame(width: 40, height: 40)
+
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(track.title)
+                                .font(.body)
+                                .lineLimit(1)
+                            Text(track.artist)
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                        }
+                    }
+                }
+                .onDelete { indexSet in
+                    for idx in indexSet {
+                        libraryStore.removeTrack(id: tracks[idx].id, from: currentPlaylist)
+                    }
+                }
+                .onMove { source, dest in
+                    libraryStore.moveTracks(in: currentPlaylist, from: source, to: dest)
+                }
+            }
+            .environment(\.editMode, .constant(.active))
+            .navigationTitle("Порядок треков")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Готово") { dismiss() }
+                }
+            }
         }
     }
 }

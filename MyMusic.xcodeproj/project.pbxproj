@@ -21,6 +21,8 @@
 		2433A421D97E4AAAA3B059E2 /* AlbumCardView.swift in Sources */ = {isa = PBXBuildFile; fileRef = AB5ACB6717E44049B0657595 /* AlbumCardView.swift */; };
 		31FF91DA832D40B98C1E12EA /* AlbumsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = BC033DDC2EB940C2AC820785 /* AlbumsView.swift */; };
 		3F50F5DF277443F786F599DA /* AudioEngineManager.swift in Sources */ = {isa = PBXBuildFile; fileRef = D01DA1B4EBB64E4386877862 /* AudioEngineManager.swift */; };
+		B20000000000000000000001 /* VideoPlaybackCoordinator.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000000000000000000001 /* VideoPlaybackCoordinator.swift */; };
+		B20000000000000000000002 /* VideosView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000000000000000000002 /* VideosView.swift */; };
 		432A0FEFA2B448C7A320F42A /* BlurredArtworkBackground.swift in Sources */ = {isa = PBXBuildFile; fileRef = F014C07443BB43B9974D3C63 /* BlurredArtworkBackground.swift */; };
 		70693C167C0A4627A21852BB /* RepeatMode.swift in Sources */ = {isa = PBXBuildFile; fileRef = B5FC478C84F24BBC94BA6C97 /* RepeatMode.swift */; };
 		7700EB7A1D33411ABFDC8F58 /* VerticalSliderView.swift in Sources */ = {isa = PBXBuildFile; fileRef = B610C384BE88433488408899 /* VerticalSliderView.swift */; };
@@ -80,6 +82,8 @@
 		ED6071F61432433D9A5B7C15 /* EqualizerViewModel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = EqualizerViewModel.swift; sourceTree = "<group>"; };
 		F014C07443BB43B9974D3C63 /* BlurredArtworkBackground.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BlurredArtworkBackground.swift; sourceTree = "<group>"; };
 		F7143555FB894F15AF854298 /* EqualizerView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = EqualizerView.swift; sourceTree = "<group>"; };
+		A20000000000000000000001 /* VideoPlaybackCoordinator.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = VideoPlaybackCoordinator.swift; sourceTree = "<group>"; };
+		A20000000000000000000002 /* VideosView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = VideosView.swift; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -131,6 +135,7 @@
 				ADD5BECACEC2415AA44E124B /* LibraryStore.swift */,
 				E3BA7DF4DF88428DB16A4E39 /* NowPlayingManager.swift */,
 				538B7BC767D0495AAB9F6285 /* ThemeManager.swift */,
+				A20000000000000000000001 /* VideoPlaybackCoordinator.swift */,
 			);
 			path = Services;
 			sourceTree = "<group>";
@@ -187,6 +192,14 @@
 			path = Edit;
 			sourceTree = "<group>";
 		};
+		G20000000000000000000001 /* Videos */ = {
+			isa = PBXGroup;
+			children = (
+				A20000000000000000000002 /* VideosView.swift */,
+			);
+			path = Videos;
+			sourceTree = "<group>";
+		};
 		7A29855E04AD40B78B4F628A /* Views */ = {
 			isa = PBXGroup;
 			children = (
@@ -195,6 +208,7 @@
 				554371B177094C11898AB46D /* Player */,
 				5FA5A3604F874C6BB6CD0F08 /* Library */,
 				8398DF2B891D4D378BF8342F /* Albums */,
+				G20000000000000000000001 /* Videos */,
 				4D35D00FECD5460BBF8763CD /* Equalizer */,
 				C8E4C001CCFC4F50A8D57627 /* Settings */,
 			);
@@ -357,6 +371,8 @@
 				2433A421D97E4AAAA3B059E2 /* AlbumCardView.swift in Sources */,
 				91F333D341084285A7E4C438 /* AlbumDetailView.swift in Sources */,
 				31FF91DA832D40B98C1E12EA /* AlbumsView.swift in Sources */,
+				B20000000000000000000001 /* VideoPlaybackCoordinator.swift in Sources */,
+				B20000000000000000000002 /* VideosView.swift in Sources */,
 				DFA5EEFEECE641B7B91E0CAB /* EqualizerView.swift in Sources */,
 				FA17AA57E78544F4A2F37E60 /* SpeedAndPitchSectionView.swift in Sources */,
 				7700EB7A1D33411ABFDC8F58 /* VerticalSliderView.swift in Sources */,

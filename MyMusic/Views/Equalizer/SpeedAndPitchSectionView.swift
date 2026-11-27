@@ -4,6 +4,11 @@ import SwiftUI
 struct SpeedAndPitchSectionView: View {
     @ObservedObject var eqVM = EqualizerViewModel.shared
     @ObservedObject private var themeManager = ThemeManager.shared
+    @ObservedObject private var playerVM = PlayerViewModel.shared
+
+    private var isVideoPlaying: Bool {
+        playerVM.currentTrack?.isVideo == true
+    }
 
     private var isModified: Bool {
         abs(eqVM.playbackRate - 1.0) > 0.005 || abs(eqVM.pitchShift) > 0.05
@@ -60,7 +65,7 @@ struct SpeedAndPitchSectionView: View {
                             .font(.subheadline)
                             .fontWeight(.semibold)
 
-                        Text(pitchStatusString)
+                        Text(isVideoPlaying ? "Доступно только для аудиотреков" : pitchStatusString)
                             .font(.caption2)
                             .foregroundStyle(.secondary)
                     }
@@ -94,6 +99,8 @@ struct SpeedAndPitchSectionView: View {
                     pitchChip(semitones: 3, label: "+3")
                 }
             }
+            .disabled(isVideoPlaying)
+            .opacity(isVideoPlaying ? 0.45 : 1.0)
             .padding(14)
             .background(
                 RoundedRectangle(cornerRadius: 14, style: .continuous)
